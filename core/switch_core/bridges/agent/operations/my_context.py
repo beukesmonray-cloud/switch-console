@@ -1,0 +1,341 @@
+"""`get_my_context`: where an agent is, and for whom, in one read.
+
+An assistant like switch-buddy has to know who it is talking to, what kind of
+server it runs on, and how that person's workspace is set up before it can
+say anything useful about setting something up: whether Slack is installed
+with the official app or would need an app of the person's own, whether their
+chat account is linked, which services they connected and which agents use
+them. Each of those lives in a different table; this answers them together,
+from the server's own data at the moment of asking.
+
+It shows what the agent's owner may see and nothing more: the workspace's
+messaging apps, which every member sees, and otherwise the owner's own
+connections, agents and machines.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from switch_core import messaging_platforms
+from switch_core.addressing import policy_kind
+from switch_core.bridges.agent.operations.agent_management import management_port
+from switch_core.bridges.agent.operations.context import get_agent_id, get_protocol
+from switch_core.bridges.agent.operations.registry import operation
+from switch_core.connections.loader import CATALOG
+from switch_core.db.models import (
+    Agent,
+    MessagingInstall,
+    ServiceConnection,
+    Tenant,
+    TenantMember,
+    User,
+    require_tenant_id,
+)
+from switch_core.db.session_scope import tenant_session
+from switch_core.db.stores.service_connection_store import ServiceConnectionStore
+from switch_core.version import switch_core_version
+
+_CONNECTIONS = ServiceConnectionStore()
+
+
+@operation
+async def get_my_context() -> dict[str, Any]:
+    """Who you are talking for, and how their Switch is set up, in one read.
+
+    Call it at the start of a conversation in which you help someone set
+    something up or explain their setup, and again when what you need may have
+    changed. It reads the server as it is now. Shows only what your owner may
+    see: the workspace's messaging apps, and otherwise your owner's own
+    connections, agents and machines.
+
+    Returns:
+        {you, person, workspace, server, messaging_apps, services, agents,
+        machines}.
+
+        `you`: {name, can_manage_agents}, the agent making the call.
+        `person`: your owner, {name, email, workspace_role, workspace_admin,
+        runs_server}. `workspace_role` is "admin" or "member".
+        `workspace_admin` is whether they may set up messaging apps and invite
+        people: an admin of the workspace, or the server's own
+        administrator, which `runs_server` marks.
+        `workspace`: {id, name, members}.
+        `server`: {kind, version, features}. `kind` is "switch_cloud",
+        "managed_by_console" (Switch Console runs it, on this computer or a
+        host it set up) or "self_hosted". `features` lists the feature flags
+        this server turned on.
+
+        `messaging_apps`: {connected, how_to_add}.
+        `connected` lists the workspace's messaging apps, each {id, platform,
+        name, status, is_default, installed_with, your_account_linked,
+        your_account_link, your_usernames}. `id` is the `bridge_id` that `create_room` takes.
+        `installed_with` is "official_app" (the Switch app, added with one
+        click) or "own_app" (an app someone created and pasted tokens from).
+        `your_account_linked` is whether your owner's account on that platform
+        is linked to their Switch user; until it is, agents that answer only
+        their owner do not recognise them there.
+        `your_account_link` says more: "verified" (linked and confirmed from
+        the chat account), "unverified" (linked before links needed
+        confirming; it works, and Console asks them to confirm it), "pending"
+        (waiting for them to post, from that account, the code Console
+        shows them, so it does not count yet: they started linking, or an
+        admin required them to confirm an older link) or "none".
+        `your_usernames` are your owner's usernames on that app, empty until
+        their account is linked. People are named by these, never by their
+        Switch name, in `create_room`'s and `add_users_to_room`'s `user_names`
+        on a room on that app.
+        `how_to_add` lists every platform this server can connect, each
+        {platform, name, path, who}. `path` is "official_app" when this server
+        offers the Switch app for it (Add to Slack, or adding the bot to a
+        chat) and "own_app" when someone has to create an app on the
+        platform and paste its tokens. `who` is "admins" or "anyone".
+
+        `services`: what agents can be given access to (GitHub and the like),
+        each {slug, name, available, unavailable_reason, unavailable_code,
+        workspace_enabled, connection, agents_using}. `available` is whether
+        your owner can use it here: this server has it set up and the
+        workspace has it on. `unavailable_code` says why this server can't,
+        one of "switched_off" (its operator turned it off), "needs_https" (it
+        can't work on this server), "app_not_set_up" (its operator can set it
+        up under Settings → Connector apps in Switch Console),
+        "organization_app_unusable" (the app your organization saved for it
+        can't be used), "not_set_up", "not_fully_set_up" or
+        "key_never_expires" (it connects with a key that never expires,
+        which Switch does not hand to agents).
+        `workspace_enabled` is false where the workspace has it switched off,
+        which a workspace admin changes under Settings → Connectors in Switch
+        Console; until then nobody in it can connect it or give it to agents.
+        `connection` is your owner's: "not_connected", "active",
+        "needs_reauthorization" (including one made through an app this server
+        no longer uses) or "error"; only an "active" one can be given to an
+        agent. `agents_using` names your owner's agents granted it. Empty
+        when this server has service connections off.
+
+        `agents`: your owner's agents, each {id, name, display_name,
+        who_can_talk, can_manage_agents, services, managed}. `who_can_talk`
+        is "owner_only", "owner_and_owner_agents", "anyone" or "custom".
+        `managed` is null for an agent Switch does not run on a machine, else
+        {machine, desired_state, auto_mode, auto_approve, process}.
+        `auto_mode` is whether the provider's automatic review decides which
+        actions need approval; `auto_approve` is bypass, running every tool
+        without asking anyone whatever `auto_mode` says.
+
+        `machines`: your owner's machines as `list_machines` reports them, or
+        null when this server does not run agent management.
+    """
+    protocol = get_protocol()
+    tenant_id = require_tenant_id()
+    async with tenant_session(protocol.session_factory, tenant_id) as session:
+        caller = await protocol.agent_store.get(session, get_agent_id())
+        if caller is None:
+            raise ValueError(f"Unknown agent: {get_agent_id()}")
+        if caller.owner_id is None:
+            raise PermissionError(
+                f"Agent {caller.name} has no owner, so there is nobody whose "
+                "context it could describe."
+            )
+        owner = await session.get(User, caller.owner_id)
+        if owner is None:
+            raise PermissionError(f"Agent {caller.name}'s owner no longer exists.")
+        tenant = await session.get(Tenant, tenant_id)
+        role = await protocol.user_store.effective_tenant_role(
+            session, tenant_id, owner.id
+        )
+        members = await session.scalar(select(func.count()).select_from(TenantMember))
+        agents = await protocol.agent_store.get_by_owner(session, owner.id)
+        usernames_by_bridge: dict[str, list[str]] = {}
+        link_by_bridge: dict[str, str] = {}
+        for identity, claim in await protocol.external_user_store.claims_of_user(
+            session, owner.id
+        ):
+            usernames_by_bridge.setdefault(identity.bridge_id, []).append(
+                identity.external_username
+            )
+            if claim.verified_at is not None:
+                link_by_bridge[identity.bridge_id] = "verified"
+            else:
+                link_by_bridge.setdefault(identity.bridge_id, "unverified")
+        for (
+            identity,
+            _request,
+        ) in await protocol.external_user_store.link_requests_of_user(
+            session, owner.id
+        ):
+            link_by_bridge.setdefault(identity.bridge_id, "pending")
+        installed_bridges = set(
+            await session.scalars(
+                select(MessagingInstall.bridge_id).where(
+                    MessagingInstall.status == "active",
+                    MessagingInstall.bridge_id.is_not(None),
+                )
+            )
+        )
+        connections = {
+            connection.service: connection
+            for connection in await _CONNECTIONS.list_connections(session, owner.id)
+        }
+        grants = {
+            agent.id: [
+                grant.service
+                for grant in await _CONNECTIONS.list_grants(session, agent.id)
+            ]
+            for agent in agents
+        }
+        switched_off = (
+            set()
+            if protocol.service_broker is None
+            else await protocol.service_broker.workspace_disabled(session)
+        )
+        bridges = await protocol.bridge_store.get_listed(session)
+        services = await _services(
+            session, protocol, connections, agents, grants, switched_off
+        )
+
+    admin = role == "admin" or owner.role == "admin"
+    port = management_port()
+    managed = (
+        {
+            entry["agent_id"]: entry
+            for entry in await port.list_managed_agents(tenant_id, owner.id)
+        }
+        if port is not None
+        else {}
+    )
+    machines = (
+        await port.list_machines(tenant_id, owner.id) if port is not None else None
+    )
+
+    return {
+        "you": {"name": caller.name, "can_manage_agents": caller.can_manage_agents},
+        "person": {
+            "name": owner.name,
+            "email": owner.email,
+            "workspace_role": role,
+            "workspace_admin": admin,
+            "runs_server": owner.role == "admin",
+        },
+        "workspace": {
+            "id": tenant_id,
+            "name": tenant.name if tenant is not None else None,
+            "members": members,
+        },
+        "server": {
+            "kind": protocol.config.deployment_kind,
+            "version": switch_core_version(),
+            "features": sorted(
+                key for key, enabled in protocol.config.feature_flags.items() if enabled
+            ),
+        },
+        "messaging_apps": {
+            "connected": [
+                {
+                    "id": bridge.id,
+                    "platform": bridge.type,
+                    "name": bridge.display_name,
+                    "status": bridge.status,
+                    "is_default": bridge.is_default,
+                    "installed_with": (
+                        "official_app" if bridge.id in installed_bridges else "own_app"
+                    ),
+                    "your_account_linked": bridge.id in usernames_by_bridge,
+                    "your_account_link": link_by_bridge.get(bridge.id, "none"),
+                    "your_usernames": sorted(usernames_by_bridge.get(bridge.id, [])),
+                }
+                for bridge in bridges
+            ],
+            "how_to_add": _how_to_add(protocol),
+        },
+        "services": services,
+        "agents": [
+            {
+                "id": agent.id,
+                "name": agent.name,
+                "display_name": agent.display_name,
+                "who_can_talk": policy_kind(agent.addressing_policy),
+                "can_manage_agents": agent.can_manage_agents,
+                "services": grants[agent.id],
+                "managed": (
+                    {
+                        "machine": managed[agent.id].get("machine"),
+                        "desired_state": managed[agent.id].get("desired_state"),
+                        "auto_mode": managed[agent.id].get("auto_mode"),
+                        "auto_approve": managed[agent.id].get("auto_approve"),
+                        "process": (managed[agent.id].get("actual") or {}).get(
+                            "process"
+                        ),
+                    }
+                    if agent.id in managed
+                    else None
+                ),
+            }
+            for agent in agents
+        ],
+        "machines": machines,
+    }
+
+
+def _how_to_add(protocol: Any) -> list[dict[str, Any]]:
+    service = protocol.install_service
+    official = set(service.platforms()) if service is not None else set()
+    entries = []
+    for platform in sorted(protocol.collab_lifecycle.get_registered_types()):
+        claimed = platform in official and service.installer(platform).installs_by_claim
+        entries.append(
+            {
+                "platform": platform,
+                "name": messaging_platforms.display_name(platform),
+                "path": "official_app" if platform in official else "own_app",
+                # Turning a platform on is an admin's; once on, anyone adds a
+                # chat by adding the bot to it.
+                "who": "anyone" if claimed else "admins",
+            }
+        )
+    return entries
+
+
+async def _services(
+    session: AsyncSession,
+    protocol: Any,
+    connections: dict[str, ServiceConnection],
+    agents: list[Agent],
+    grants: dict[str, list[str]],
+    switched_off: set[str],
+) -> list[dict[str, Any]]:
+    broker = protocol.service_broker
+    if broker is None:
+        return []
+    names = {agent.id: agent.display_name or agent.name for agent in agents}
+    entries = []
+    for entry in CATALOG.values():
+        definition = entry.definition
+        if not definition.enabled:
+            continue
+        standing = await broker.standing(session, definition.slug)
+        unavailable = standing.unavailable
+        workspace_enabled = definition.slug not in switched_off
+        entries.append(
+            {
+                "slug": definition.slug,
+                "name": definition.name,
+                "available": unavailable is None
+                and standing.connectable
+                and workspace_enabled,
+                "unavailable_reason": None
+                if unavailable is None
+                else unavailable.reason,
+                "unavailable_code": None if unavailable is None else unavailable.code,
+                "workspace_enabled": workspace_enabled,
+                "connection": broker.connection_status(
+                    standing, connections.get(definition.slug)
+                ),
+                "agents_using": sorted(
+                    names[agent_id]
+                    for agent_id, services in grants.items()
+                    if definition.slug in services
+                ),
+            }
+        )
+    return entries

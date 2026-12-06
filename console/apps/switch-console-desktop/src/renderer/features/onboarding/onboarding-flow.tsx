@@ -1,0 +1,321 @@
+import { observer } from 'mobx-react-lite';
+import { Fragment, useEffect } from 'react';
+import { BuddyStep } from '@renderer/features/switch-buddy/buddy-step';
+import { openBuddyAfterOnboarding } from '@renderer/features/switch-buddy/open-buddy';
+import { ExternalServerStep, SignInStep } from '@renderer/features/switch-servers/AddServerModal';
+import { switchServersStore } from '@renderer/features/switch-servers/switch-servers-store';
+import { workspacesStore } from '@renderer/features/workspaces/workspaces-store';
+import { rpc } from '@renderer/lib/ipc';
+import { useNavigate } from '@renderer/lib/layout/navigation-provider';
+import { report } from '@renderer/lib/telemetry/report';
+import { WizardChromeProvider } from '@renderer/lib/ui/wizard-frame';
+import type {
+  AddServerChoiceName,
+  AddServerStepName,
+} from '@shared/core/switch-servers/add-server-steps';
+import type { SwitchServer } from '@shared/core/switch-servers/switch-servers';
+import type { RendererTelemetryEvents } from '@shared/core/telemetry/renderer-events';
+import { CreateWorkspacePage } from './create-workspace-page';
+import { HowToRunPage } from './how-to-run-page';
+import { LocalSetupProgress } from './local-setup-progress';
+import { OnboardingIntro } from './onboarding-intro';
+import { onboardingStore, type OnboardingPage } from './onboarding-store';
+import { PickWorkspacePage } from './pick-workspace-page';
+import { WelcomePage } from './welcome-page';
+
+/**
+ * The first-run pages and the add-server wizard's steps, named against each
+ * other so both funnels answer the same question.
+ *
+ * The pages that set a server up are the wizard's own steps drawn full window,
+ * so reporting them under new names would split "how far did people get" in
+ * two. `firstRun` on the event is what keeps them apart where it matters. The
+ * welcome, workspace and buddy pages belong to no step of the wizard and are
+ * not reported here.
+ */
+const STEP_FOR_PAGE: Record<OnboardingPage, AddServerStepName | null> = {
+  welcome: null,
+  howToRun: 'choose',
+  local: 'local',
+  connect: 'external',
+  signIn: 'signIn',
+  pickWorkspace: null,
+  createWorkspace: null,
+  meetBuddy: null,
+};
+
+/**
+ * Which path each page belongs to. Whether a server signed in to was typed in,
+ * was Switch Cloud or was started here is the one thing the table cannot know,
+ * so `choiceForPage` refines it.
+ */
+const CHOICE_FOR_PAGE: Record<OnboardingPage, AddServerChoiceName> = {
+  welcome: 'none',
+  howToRun: 'none',
+  local: 'local',
+  connect: 'external',
+  signIn: 'external',
+  pickWorkspace: 'external',
+  createWorkspace: 'external',
+  meetBuddy: 'external',
+};
+
+/**
+ * Everything the window shows before there is a workspace to show: what
+ * Switch is, where it runs, signing in, the workspace, and meeting
+ * switch-buddy, the first agent, which the flow ends in a chat with.
+ *
+ * The pages that set the server up are the add-server wizard's own steps,
+ * drawn full window instead of in a dialog, so the Docker check, the
+ * connection form and the sign-in cannot drift from what the rest of the app
+ * does.
+ */
+/** Each page as the first-run funnel names it. */
+const FUNNEL_PAGE: Record<OnboardingPage, RendererTelemetryEvents['onboarding_page']['page']> = {
+  welcome: 'welcome',
+  howToRun: 'how_to_run',
+  local: 'local_setup',
+  connect: 'server_address',
+  signIn: 'sign_in',
+  pickWorkspace: 'choose_workspace',
+  createWorkspace: 'create_workspace',
+  meetBuddy: 'meet_buddy',
+};
+
+/** How the install runs Switch, once the page on screen says. */
+function funnelPath(page: OnboardingPage): RendererTelemetryEvents['onboarding_page']['path'] {
+  if (page === 'welcome' || page === 'howToRun') return 'none';
+  if (page === 'local') return 'local';
+  if (page === 'connect') return 'external';
+  return onboardingStore.via;
+}
+
+export const OnboardingFlow = observer(function OnboardingFlow() {
+  const { navigate } = useNavigate();
+  const page = onboardingStore.page;
+  // switch-buddy runs on this computer at the end, whatever server is chosen:
+  // its providers are checked now, while the person signs in, so the buddy's
+  // page knows what is signed in by the time it opens.
+  useEffect(() => {
+    void rpc.embeddedController.precheckProviders();
+  }, []);
+  // Every page as it opens, so the last one an install reports is where it
+  // stopped.
+  useEffect(() => {
+    // The workspace picker says so itself: it often moves straight on, and a
+    // page the person never saw must not count as reached.
+    if (page === 'pickWorkspace') return;
+    report('onboarding_page', { page: FUNNEL_PAGE[page], path: funnelPath(page) });
+  }, [page]);
+
+  const goTo = (page: OnboardingPage) => {
+    onboardingStore.goTo(page);
+    reportPage(page);
+  };
+
+  /** Back one page, as every page's Back goes: the flow decides where that is, not the page. */
+  const back = () => {
+    const from = onboardingStore.page;
+    const to = onboardingStore.back();
+    if (to !== from) reportPage(to);
+  };
+
+  /** Leave the first-run pages for the app, on the server they set up. */
+  const finish = (serverId: string | null) => {
+    onboardingStore.reset();
+    if (serverId === null) return;
+    void switchServersStore.setActive(serverId);
+    navigate('server', { serverId });
+  };
+
+  /** Leave them for the buddy's chat: its own once it exists, else the one waiting for a provider. */
+  const finishWithBuddy = async (
+    serverId: string,
+    agent: { agentId: string; name: string } | null
+  ) => {
+    // The destination is chosen, and its chat found or made, while the flow
+    // is still on screen: ending the flow first would draw the app's home
+    // page for the moment that takes, then jump to the buddy.
+    await switchServersStore.setActive(serverId);
+    await openBuddyAfterOnboarding(serverId, agent);
+    onboardingStore.reset();
+  };
+
+  // The server as the list has it, not as the flow remembers it: it can be
+  // deleted from under the flow once the window is the workspace again for a
+  // view that does not need one.
+  const server = switchServersStore.serverById(pageServerId());
+
+  const exit =
+    server !== null
+      ? { label: 'Finish later', onExit: () => finish(server.id) }
+      : onboardingStore.rehearsal
+        ? { label: 'Back to the app', onExit: () => finish(null) }
+        : null;
+
+  return (
+    <WizardChromeProvider chrome="page" exit={exit}>
+      {/* Keyed by page, so each one opens afresh, with its entrance. */}
+      <Fragment key={page}>{currentPage(server, goTo, back, finish, finishWithBuddy)}</Fragment>
+    </WizardChromeProvider>
+  );
+});
+
+/**
+ * The server the page on screen is the setup of, if it has one yet: the one a
+ * managed path brought up, while its page is on screen, or the one signed in
+ * to on the pages after.
+ */
+function pageServerId(): string | null {
+  const page = onboardingStore.page;
+  if (onboardingStore.registeredOn?.page === page) return onboardingStore.registeredOn.serverId;
+  if (CHOICE_FOR_PAGE[page] !== 'external') return null;
+  return onboardingStore.server?.id ?? null;
+}
+
+/**
+ * A server was added or found: sign in to it, unless this Console is signed in
+ * already — replaying these pages against a server it knows — when the
+ * workspace is next.
+ */
+function connectedTo(server: SwitchServer, via: 'external' | 'cloud'): void {
+  const signedIn = switchServersStore.isConnected(server.id);
+  onboardingStore.connected(server, via, signedIn);
+  if (!signedIn) reportPage('signIn');
+}
+
+function choiceForPage(page: OnboardingPage): AddServerChoiceName {
+  const choice = CHOICE_FOR_PAGE[page];
+  if (choice === 'external' && page !== 'connect' && onboardingStore.via !== 'external')
+    return onboardingStore.via;
+  return choice;
+}
+
+function reportPage(page: OnboardingPage): void {
+  const step = STEP_FOR_PAGE[page];
+  if (step === null) return;
+  report('add_server_step', { step, choice: choiceForPage(page), first_run: true });
+}
+
+function currentPage(
+  server: SwitchServer | null,
+  goTo: (page: OnboardingPage) => void,
+  back: () => void,
+  finish: (serverId: string | null) => void,
+  finishWithBuddy: (
+    serverId: string,
+    agent: { agentId: string; name: string } | null
+  ) => Promise<void>
+) {
+  switch (onboardingStore.page) {
+    case 'welcome':
+      if (onboardingStore.introPending)
+        return <OnboardingIntro onDone={() => onboardingStore.introPlayed()} />;
+      return (
+        <WelcomePage
+          onContinue={() => goTo('howToRun')}
+          onLeave={onboardingStore.rehearsal ? () => finish(null) : null}
+        />
+      );
+    case 'howToRun':
+      return (
+        <HowToRunPage
+          onBack={back}
+          onLocal={() => goTo('local')}
+          onExternal={() => goTo('connect')}
+        />
+      );
+    case 'local':
+      return (
+        <LocalSetupProgress
+          onBack={back}
+          onDone={(serverId) => {
+            // Console signed in to the stack it runs as its admin: the
+            // workspace is next, not a sign-in page.
+            const started = serverId === null ? null : switchServersStore.serverById(serverId);
+            if (started) onboardingStore.startedLocally(started);
+            else finish(serverId);
+          }}
+          onRegistered={(serverId) => onboardingStore.registered('local', serverId)}
+        />
+      );
+    case 'signIn':
+      // Needs the server the previous page added; without one the flow goes
+      // back to the page that makes it rather than drawing a form against nothing.
+      if (server === null) break;
+      return (
+        <SignInStep
+          server={server}
+          onBack={back}
+          onClose={null}
+          onSignedIn={() => goTo('pickWorkspace')}
+        />
+      );
+    case 'pickWorkspace':
+      if (server === null) break;
+      return (
+        <PickWorkspacePage
+          server={server}
+          onBack={back}
+          onPicked={() => goTo('meetBuddy')}
+          onCreate={() => goTo('createWorkspace')}
+        />
+      );
+    case 'createWorkspace':
+      if (server === null) break;
+      return (
+        <CreateWorkspacePage
+          server={server}
+          // Nothing to go back to when the account is in no workspace and has
+          // no invitation: the picker sent the user straight here.
+          onBack={onboardingStore.previousPage === null ? null : back}
+          onCreated={() => goTo('meetBuddy')}
+        />
+      );
+    case 'meetBuddy': {
+      if (server === null) break;
+      const workspaceId = workspacesStore.idOnServerInScope(server.id);
+      // The buddy belongs to a workspace; with none open there is one to choose first.
+      if (workspaceId === null)
+        return (
+          <PickWorkspacePage
+            server={server}
+            onBack={back}
+            onPicked={() => goTo('meetBuddy')}
+            onCreate={() => goTo('createWorkspace')}
+          />
+        );
+      return (
+        <BuddyStep
+          serverId={server.id}
+          workspaceId={workspaceId}
+          onCreated={(agent) => void finishWithBuddy(server.id, agent)}
+          onSetupOpened={() =>
+            report('onboarding_page', { page: 'provider_setup', path: onboardingStore.via })
+          }
+          onSkip={() => void finishWithBuddy(server.id, null)}
+          onNotOffered={() => finish(server.id)}
+        />
+      );
+    }
+    case 'connect':
+      break;
+  }
+
+  return (
+    <ExternalServerStep
+      initialUrl={null}
+      initialName={null}
+      serverId={null}
+      isEdit={false}
+      firstRun
+      existing={server}
+      // Also drawn for a later page whose server is gone, so its Back is the
+      // address form's own rather than that page's.
+      onBack={() => goTo('howToRun')}
+      onClose={() => goTo('howToRun')}
+      onSuccess={() => finish(server?.id ?? null)}
+      onConnected={(added) => connectedTo(added, 'external')}
+    />
+  );
+}

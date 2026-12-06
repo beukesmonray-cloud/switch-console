@@ -1,0 +1,420 @@
+# Switch Cloud machines on EC2
+
+A Switch Cloud machine is an EC2 VM, one per user whatever workspaces they
+use it in, that runs the standard `switch-agent-controller`, the program a
+laptop or an SSH host runs agents with, once per workspace. The user's managed
+agents placed on it run there, each as a Linux user of its own. Each machine
+has a retained, encrypted EBS data disk.
+
+This directory holds what runs the machines:
+
+- `controller/`: the hosted controller, a Python service on the existing EKS
+  cluster that creates, starts, stops and deletes the VMs and their disks. It
+  keeps desired and observed state in SQLite, behind an exclusive
+  reconciliation lock. Operator commands queue desired state for it; it exposes
+  no web API.
+- `machine/`: the machine image and its boot. See [its README](machine/README.md)
+  for how a machine enrolls its controller and starts.
+- `terraform/`: a separate VPC, a private subnet with NAT egress and no inbound
+  access, the machines' one instance role, which holds no permissions, and an
+  IRSA role for the hosted controller.
+- `chart/`: the hosted controller's chart: a digest-pinned image, one replica
+  with a Recreate rollout, a private retained volume for its database, and no
+  exposed port.
+
+Machines never join the cluster. They reach Switch over its public,
+authenticated HTTPS API, as any agent controller does.
+
+## How a user gets a machine
+
+Picking "Switch Cloud" in Switch Console claims the user's machine
+(`POST /gateway/hosted-machines/ensure`), or joins it from this workspace when
+the user already has one, and creates a managed agent on the machine's
+controller for this workspace once it has reported. A machine serves up to 8
+workspaces. Self sign-up claims one too, so it warms
+while the user signs in. The hosted controller polls Core for the machines that
+should exist, creates the data volume, and launches the VM with a bundle as its
+user data. The machine runs one agent controller per workspace seated on it,
+and the bundle (version 5) lists them in Core's order, each under its seat key
+with either the controller it enrolled as or a one-time enrollment code. The
+machine enrolls each controller with its code, and their status reports are
+its heartbeat from then on. The machine sleeps only once every controller on it reports no session,
+and its disk is retained only once no workspace has an agent on it. An
+instance's user data is set when it launches:
+when a controller must enroll again or a workspace joins the machine, the hosted controller stops the instance if it is running, terminates
+it and launches a new one with the new bundle, on the same data volume. A
+bundle that only names the controllers enrolled with the codes the instance
+already holds does not replace the instance.
+
+Provider logins are given to the machine on demand from Switch Console, sealed
+to its controller's own key: Core relays only ciphertext.
+
+## Enable cloud machines
+
+Switch Console offers cloud machines on a server whose `hosted_agents` feature
+flag is on. The server runs them only once it is set up as below. A server with the
+flag on and nothing set up answers a claim with "This server does not support
+cloud agents."
+
+Mount a private JSON file through `HOSTED_CONTROLLER_CONFIG_PATH` with
+`allowed_tenant_ids`, a dedicated `token` of at least 32 characters and the
+HTTPS `agent_api_endpoint` the machines enroll against. `allowed_tenant_ids`
+lists the workspaces whose members may use cloud machines, or is `null` for
+every workspace. Core refuses unknown keys, the old `tenant_id` among them.
+`HOSTED_LAUNCH_CAPACITY` is how many machines may exist at once across the
+server, one per user, 0–100; 0
+means the server cannot run them. Keep it no higher than the hosted controller's
+`max_machines`. The backend chart exposes
+`switchCore.hostedControllerSecret` (file `controller.json`),
+`switchCore.hostedLaunchCapacity`, `switchCore.hostedIdleStopMinutes` and
+`switchCore.hostedDiskRetentionDays`.
+
+Mount a secret with `gateway.json` for the hosted controller, holding `origin`,
+the matching `token` and `instance_type`, and set the chart's
+`gatewaySecretName` to it. `instance_type` is the type of every machine, not
+only of the machines created after it is set: changing it resizes existing
+machines too, each the next time it gets a new instance (a recovery, new user
+data, a start after being retained, or `upgrade`), so it changes the cost and
+vCPU quota of the whole fleet. A machine that only stops and starts keeps its
+instance and its type. See "Operator commands" for moving a machine on purpose.
+It must be one of `allowed_instance_types` in both Terraform and the controller
+configuration; `c7i.2xlarge` is recommended. The token authorizes only the
+hosted controller routes, for every machine on the server: their lifecycle
+and the controllers they run, never a workspace's agents, rooms or logins. It
+is not a user or agent API key.
+
+Keep every value and key out of this public repository.
+
+## Prepare an environment
+
+1. Select a dedicated account and inventory its EKS version, OIDC issuer,
+   StorageClass, IAM boundaries, quotas and regional capacity.
+2. Bake the machine image as [machine/README.md](machine/README.md) describes.
+   It must have the configured root device name and exactly one EBS root
+   mapping. Disks are created with `alias/aws/ebs`.
+3. Configure Terraform in the private deployment overlay: the image, AZ,
+   CIDRs, allowed instance types, and the controller's namespace and service
+   account. Review the plan before applying.
+4. Build the hosted controller image and record its digest. Put Terraform's
+   subnet, security group, AZ and `machine_instance_profile_arn` outputs into
+   the controller configuration, and deploy the chart with its IRSA role and a
+   CSI-backed StorageClass.
+
+The network has its own NAT gateway and public IPv4 address, which cost money
+while machines are stopped too. Machines need the Switch API, the model
+providers' APIs and the package registries. There is no peering, no SSH
+ingress and no Docker socket. VPC NACLs block RFC1918 egress but not IMDS or the
+AWS resolver: agents cannot reach instance metadata (their units deny it), but
+grant the instance role no authority anyway. The boot reads the machine's
+bundle from instance metadata as root. Anyone in the AWS account who can read
+an instance's user data can read its enrollment codes, each spent at the boot
+that enrolls its controller and expiring after 30 minutes.
+
+## Controller configuration
+
+The chart takes a non-secret `controllerConfig` map:
+
+- `installation_id`, `region`, `availability_zone`, `subnet_id`, `security_group_ids`
+- `image_id`, `root_device_name`, `allowed_instance_types`
+- `max_machines`: 1–100. It caps both the machines not deleted and the
+  running instances.
+- `root_volume_gib`, `data_volume_gib`, `poll_interval_seconds`
+- `instance_profile_arn`: the machines' instance profile, the Terraform
+  `machine_instance_profile_arn` output. An instance that runs with another
+  profile needs attention, so do not change it while machines exist.
+
+The chart fixes `state_db_path` and `lock_path` on its retained volume; a
+standalone installation must give absolute paths for both. Back up the database.
+Never run two installations with the same installation ID, scale the
+Deployment, or bypass the lock. The probes check a local progress timestamp, not
+cloud or provider readiness.
+
+The hosted controller may change only the data retention of the instances it
+tagged as its own, never their user data or security groups.
+
+## Operator commands
+
+Run them in the controller pod, with the same configuration and database. They
+queue desired state for the running reconciler.
+
+```sh
+switch-hosted-controller --config /etc/switch-hosted/controller.json list
+switch-hosted-controller --config /etc/switch-hosted/controller.json status <machine-id>
+switch-hosted-controller --config /etc/switch-hosted/controller.json stop <machine-id>
+switch-hosted-controller --config /etc/switch-hosted/controller.json start <machine-id>
+switch-hosted-controller --config /etc/switch-hosted/controller.json delete <machine-id> --confirm-machine-id <machine-id> --retain-volume
+switch-hosted-controller --config /etc/switch-hosted/controller.json --gateway-config /etc/switch-hosted-gateway/gateway.json upgrade <machine-id> --confirm-instance-id i-0123456789abcdef0
+```
+
+Every new instance of a machine launches from the configured image, as
+`gateway.json`'s `instance_type`: a relaunch for new user data, a recovery, or
+a retained machine starting again moves it onto a new `image_id` and instance
+type, keeping its disk. So does a stopped machine starting again: if its
+instance was launched from another image or as another type, the controller
+terminates it and launches a new one on the same data volume instead of
+starting it. A running machine is not stopped for this; it moves at its next
+start (machines stop after `HOSTED_IDLE_STOP_MINUTES` without a session). An
+instance whose data volume is not yet marked to survive termination is started
+as it is and moves at a later start.
+
+To move a machine onto the configured image and type now, without waiting for
+it to stop:
+
+1. `stop` it, and wait for `status` to report `observed_state` `stopped`.
+2. Terminate its instance (`instance_id` in `status`) with the EC2 API or
+   console, and wait until it is terminated and the data volume is detached.
+3. `upgrade` it with `--gateway-config` and the terminated `instance_id`.
+   Without `--gateway-config`, `upgrade` keeps the machine's instance type.
+4. `start` it. Its next instance launches on the same data volume.
+
+On a server whose Core runs the machine, Core may ask for it to run again
+while it is stopped; move it when no agent needs it.
+
+`allowed_instance_types` may change while machines exist: add the new type,
+set it in `gateway.json`, move every machine as above, and drop the old type
+once `list` reports `instance_type_allowed` true for each. IAM refuses to
+launch a dropped type but not to start an existing instance of one, so a
+machine left unmoved keeps running it. The other placement settings
+(installation, region, zone, subnet, security groups, root device and volume
+sizes) are bound to the state database and cannot change. A queued command is not confirmation that
+AWS has done it. Deletion needs `--confirm-machine-id` and exactly one of
+`--retain-volume` or `--delete-volume`. Deleting a machine does not remove
+snapshots, roles, the NAT gateway or the controller's database.
+
+## Stop and isolate a machine
+
+Use this to cut one machine off at once, for instance one you suspect is
+compromised or misused, while keeping its data disk to look at. Its owner
+cannot start it again, and neither can a message to one of its agents.
+
+The hosted controller's own `stop` does not hold: the controller takes the
+machine's desired state from Core on every poll, so the owner's Start or Retry
+undoes it. What holds is moving the instance onto the isolation security group,
+the Terraform `isolation_security_group_id` output, which allows no traffic
+either way. The controller treats an instance with any security groups other
+than the configured ones as needing attention and makes no further call on it:
+it does not start, stop, terminate or replace it, whatever Core asks, and its
+IAM role cannot change an instance's groups back. Core then shows the machine
+as needing repair and refuses to claim it.
+
+You need AWS credentials in the machines' account that can modify instance
+attributes, stop instances and create snapshots, and `kubectl exec` into the
+hosted controller and Switch Core pods. Below, `ctl` stands for
+`switch-hosted-controller --config /etc/switch-hosted/controller.json` in the
+controller pod and `core-admin` for `switch-cloud-machine` in a Core pod.
+
+Use `core-admin stop` only once every Core pod runs a version that has it. A
+pod still on an older version, during a rollout for instance, sees the machine
+as stopped by its owner, and its Start or a new claim starts it again.
+
+1. Find the machine. `core-admin find --owner-email <email>` lists the
+   person's machine and its `machine_id`. `ctl status <machine-id>` gives its
+   `instance_id` and `data_volume_id`.
+2. Isolate it:
+
+   ```sh
+   aws ec2 modify-instance-attribute --instance-id <instance-id> --groups <isolation-security-group-id>
+   ```
+
+   Within one poll `ctl status` reports `observed_state` `needs_attention`
+   with "instance security groups differ from immutable spec", and Core shows
+   the machine in error. Its controllers stop reporting.
+3. Stop it in Core, so that nobody can start it again even once its
+   security group is put back: `core-admin stop <machine-id> --reason "<why>"`.
+   The reason goes to the server audit log.
+4. Stop the instance with EC2. A security group change does not always end
+   connections already open, and a stop does:
+
+   ```sh
+   aws ec2 stop-instances --instance-ids <instance-id>
+   aws ec2 wait instance-stopped --instance-ids <instance-id>
+   ```
+
+   **Never terminate it.** A terminated instance is not checked for its
+   security groups, so the controller would launch a new instance on the
+   same data disk, with the regular security group.
+5. Snapshot the data disk. It stays attached to the stopped instance.
+
+   ```sh
+   aws ec2 create-snapshot --volume-id <data-volume-id> --description "isolated machine <machine-id>"
+   ```
+
+While the machine is isolated, leave the controller's `stop`, `start`,
+`delete` and `upgrade` alone and do not detach the disk. The owner sees
+"Stopped by an administrator" in Switch Console, with nothing to click, and
+the machine's agents answer that an administrator stopped their device.
+
+An installation applied before the isolation group existed gets it from the
+next Terraform apply. To isolate a machine before then, create a security
+group in the machines' VPC and delete the allow-all egress rule AWS adds to
+every new group; check that `describe-security-group-rules` lists no rule for
+it.
+
+### Release or retire it
+
+To give the machine back:
+
+1. Move the instance back onto the worker security group, the Terraform
+   `worker_security_group_id` output, first. The instance stays stopped.
+   Released while still isolated, the machine goes back to needing repair,
+   which its owner cannot clear.
+2. `core-admin release <machine-id>`. It clears the error, and within one
+   poll the machine is stopped as though its owner had stopped it.
+3. The owner presses Start in Switch Console, which starts the same instance
+   on the same disk. A message to one of its agents does not start it.
+
+Not releasing it is safe to leave: while it is stopped by an administrator,
+Core keeps its disk past any retention and starts nothing, and the snapshot
+stays until you delete it.
+
+## Machine lifecycle
+
+When the last managed agent leaves a user's machine, its instance is
+terminated and its disk kept for `HOSTED_DISK_RETENTION_DAYS`. A new agent in
+that time starts the machine again on the kept disk; after it, the disk is
+deleted and the machine with it.
+
+An idle machine is put to sleep after `HOSTED_IDLE_STOP_MINUTES`: its
+controller reports no running session and nothing kept it active. A message
+addressed to one of its agents wakes it, and the room is told so. A machine its
+owner stopped stays stopped.
+
+A machine installs security updates every day and reboots itself within 7 days
+of one that needs a reboot, a new kernel say, even while sessions run
+([machine/README.md](machine/README.md), "Security updates and reboots"). The
+instance stays running for EC2 and the hosted controller; its controllers stop
+reporting for the minute or two the reboot takes.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `HOSTED_LAUNCH_CAPACITY` | 0 | Machines at once, at most 100. 0 disables. |
+| `HOSTED_IDLE_STOP_MINUTES` | 30 | Idle minutes before a machine sleeps. 0 disables. At most 1440. |
+| `HOSTED_DISK_RETENTION_DAYS` | 7 | Days a disk is kept after its last agent leaves. 1–90. |
+
+A machine that does not start, or whose controller does not report, within 10
+minutes goes to error. Use Retry in Switch Console.
+
+## Moving to one machine per user
+
+A machine used to belong to one workspace. It now belongs to its owner and
+runs a controller per workspace. To upgrade:
+
+1. Bake an image from this `machine/`, which reads bundle version 5, set it as
+   `image_id`, and deploy it before or with the new hosted controller: a
+   running machine on an older image is relaunched from the new one at its
+   next revision.
+2. Replace `tenant_id` in `controller.json` with `allowed_tenant_ids`: the
+   old workspace's id in a list to keep cloud machines to it, or `null`.
+3. Upgrade Core. Each machine keeps its id, its controller and its agents.
+   The migration refuses to run while one user has machines that are not
+   deleted in two workspaces.
+
+## Moving off machine slots
+
+Machines used to borrow one of a fixed pool of slots, each an IAM role and an
+assignment secret the machine read its bundle from at boot. A machine placed on
+a slot cannot move off it: its image reads the slot's secret, which is gone.
+Before upgrading an installation that has cloud machines:
+
+1. Remove every cloud agent in Switch Console and wait until Core shows no
+   cloud machine, or remove the machines in Core directly.
+2. Terminate their instances and delete their data disks.
+3. Delete the hosted controller's state database, or let it start: it forgets
+   a slot-era database whose machines are all deleted, and refuses one that
+   still has a live machine.
+4. Apply Terraform, which removes the slots' roles, and delete the slots'
+   assignment secrets and their KMS key yourself.
+5. Bake an image from this `machine/` and set it as `image_id`.
+
+## GitHub connections
+
+GitHub connections are not part of cloud machines. To let users link their
+GitHub account and grant agents repositories, set up the GitHub App with
+`switch-connector-apps` (see "Accounts, organizations and connector apps"),
+or in the chart with
+`switchCore.githubConnectionsSecret` and `switchCore.githubAppPrivateKeyPath`
+([GitHub App setup](../../docs/old/github-app-setup.md)). Register
+`<GATEWAY_PUBLIC_URL>/gateway/provider-connections/github/callback` as the
+App's callback, with expiring user tokens. Sign-in flows live in the Switch
+API process, so run it with one replica. Keep query strings out of every
+access log in front of the callback: its URL carries a single-use OAuth code.
+
+## Accounts, organizations and connector apps
+
+The dashboard has no pages for the platform operator. What spans the whole
+deployment, rather than one organization, is done with commands in a Switch
+Core pod, as `switch-cloud-machine` is, with the same configuration. Each
+change goes in the server's audit log as made by a platform operator
+command, with no account named. Below, `core` stands for
+`kubectl exec -it <core-pod> --`; use `-i` without `-t` to pipe something
+in.
+
+- `switch-orgs list` prints every organization: its id, slug and name, its
+  organization admins' e-mails, and its workspaces with their ids and how
+  many people each has. It changes nothing.
+
+  ```sh
+  core switch-orgs list
+  ```
+
+- `switch-accounts` lists, creates and deletes accounts, signs one out
+  everywhere, and makes one a platform operator or a regular account again.
+  `create` puts the account in no workspace: it signs in to an empty start
+  page until an invitation or a domain join places it. The password is read
+  from standard input, or from `--password-file`, never from the command
+  line; on a terminal it is asked for twice.
+
+  ```sh
+  core switch-accounts list --operators
+  printf '%s' "$PASSWORD" | kubectl exec -i <core-pod> -- switch-accounts create <email> --name "<name>"
+  core switch-accounts sign-out <email>
+  core switch-accounts grant-operator <email>
+  core switch-accounts revoke-operator <email>
+  ```
+
+  `delete` is a dry run unless given `--execute`: it shows the workspaces
+  the account leaves, the organizations it stops being an admin of, and in
+  each workspace its agents, devices, open chats, API keys and service
+  connections, and what passes to another admin. It refuses while the
+  account owns agents, devices or open chats, which only a running server
+  can remove: an admin of the workspace, or the person, removes them
+  first. With `--execute` you type the account's e-mail to confirm, on a
+  terminal; `--yes` skips that. Either way it looks again just before
+  deleting, and deletes nothing if the account has changed since it was
+  shown.
+
+  ```sh
+  core switch-accounts delete <email>
+  core switch-accounts delete <email> --execute
+  ```
+
+- `switch-connector-apps` sets up the apps connectors sign in through, for
+  every workspace. On a deployment with one organization its admins can do
+  this in the dashboard too; with several, this is the way. `set` checks the
+  app with the vendor and saves it only if the vendor accepts it. Its JSON
+  file, `app.json` below, holds `client_id`, the secrets the app has
+  (`client_secret`, and for GitHub `private_key`) and `replace`, true to
+  switch to a different app. Pipe it in rather than copying it into the
+  pod. Nothing the command prints is a secret.
+
+  ```sh
+  core switch-connector-apps list
+  kubectl exec -i <core-pod> -- switch-connector-apps set github --file /dev/stdin < app.json
+  core switch-connector-apps remove <service>
+  ```
+
+  `set` and `remove` take effect in every Core pod at once; there is no dry
+  run.
+
+- `switch-promote-org-admin` is break-glass: it makes someone an admin of an
+  organization whose admins can't, for example when none is left who can
+  sign in. They must already be in one of its workspaces. It is a dry run
+  unless given `--execute`, and needs `--reason`, which the organization's
+  admins read in its audit log, where the change is recorded as platform
+  access. They, and the person promoted, are e-mailed. An organization whose
+  admins are kept in WorkOS is refused: make them an admin there.
+
+  ```sh
+  core switch-promote-org-admin <organization-id-or-slug> <email> --reason "<why>"
+  core switch-promote-org-admin <organization-id-or-slug> <email> --reason "<why>" --execute
+  ```

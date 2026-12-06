@@ -1,0 +1,3056 @@
+from __future__ import annotations
+
+import logging
+import random
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal, cast
+from urllib.parse import urlencode
+
+from sqlalchemy import select
+
+from switch_core import room_admins, room_policy
+from switch_core.agent_display_name import (
+    agent_label,
+    agent_label_with_identifier,
+    label_after_rename,
+)
+from switch_core.agent_exposure import others_can_address
+from switch_core.aliases import (
+    AliasError,
+    check_alias_collisions,
+    validate_alias_format,
+)
+from switch_core.authz import Principal
+from switch_core.bridges.agent.protocol.agent_core import (
+    AgentExistsError,
+    AgentRenameRefused,
+)
+from switch_core.bridges.agent.protocol.statuses import compute_agent_statuses
+from switch_core.bridges.agent.protocol.types import (
+    AgentEvent,
+    AgentStatus,
+    CommandPayload,
+)
+from switch_core.chat_account_links import (
+    LINK_USAGE,
+    confirm_with_code,
+    strip_quotes,
+    unlink_account,
+)
+from switch_core.clients.admin_messages import AdminMessageType
+from switch_core.clients.mentions import mention_tokens as _mention_tokens
+from switch_core.db.audit import AuditAction, record_audit_event
+from switch_core.db.models import (
+    Agent,
+    CollaborationBridge,
+    ExternalUser,
+    Message,
+    Room,
+    User,
+    require_tenant_id,
+)
+from switch_core.db.session_scope import tenant_session
+from switch_core.db.stores.agent_runtime_state_store import AgentRuntimeStateStore
+from switch_core.db.stores.room_store import auto_route_fallback_in, auto_route_on_in
+from switch_core.db.stores.session_activity_store import (
+    RETRYABLE_TURN_STATUSES,
+    AgentSessionActivityStore,
+)
+from switch_core.db.stores.user_store import UserStore
+from switch_core.decision.room import (
+    AutoRouteRefused,
+    auto_route_state,
+    room_agent,
+    set_auto_route_fallback,
+    set_auto_route_on,
+)
+from switch_core.delivery.addressing import (
+    ADDRESSING_UNCLAIMED_MESSAGE,
+    AddressingResolver,
+    SenderPrincipal,
+)
+from switch_core.events import CommandEvent
+from switch_core.feature_flags import DECISION_ROUTING
+from switch_core.platform_access import administers_on_record
+from switch_core.room_invites import not_addressable_refusal
+from switch_core.room_policy import RoomAction, RoomCaller, RoomDecision
+from switch_core.room_service import names_the_owner
+from switch_core.transport import RoomRef
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from switch_core.clients.command_consumer import CommandConsumer
+    from switch_core.clients.room_meta import RoomMeta
+    from switch_core.delivery.recipient import AgentRecipient
+
+logger = logging.getLogger(__name__)
+
+
+#: Content key on an agent's join greeting, so a bridge can say how to reach
+#: the agent where the usual "tag @agent" would not work (a Telegram group the
+#: bot sees only replies and commands in).
+AGENT_GREETING_KEY = "com.switch.agent_greeting"
+
+AGENT_GREETINGS = [
+    "Hey there! Tag @{name} if you need me.",
+    "Hi! Mention @{name} to get my attention.",
+    "Hello! I'm ready — just tag @{name} when you need me.",
+    "Hey! Ping @{name} and I'll jump in.",
+    "Hi! I'm here to help — mention @{name} anytime.",
+    "Hello! Tag @{name} to loop me in.",
+    "Hey! I'm on standby — @{name} to get started.",
+    "Hi there! Just @{name} me when you're ready.",
+]
+
+CommandHandler = Callable[
+    ["AgentRecipient", RoomRef, CommandEvent, bool], Awaitable[None]
+]
+# (client, args, room_id) -> whether THIS agent is addressed by the command.
+# Targeting is a per-command policy (see Command.addressed) rather than a fixed
+# rule in on_command, so a command like `reset` can interpret its args its
+# own way.
+CommandTargeting = Callable[["AgentRecipient", str, str], Awaitable[bool]]
+# (host, room, event, meta) -> None. An admin-side usage check run by the
+# always-present admin client BEFORE agents act on a command. It posts a
+# system message when the command is misused (bad/missing target) and does
+# nothing when usage is valid; it never executes the command itself.
+CommandAdminCheck = Callable[
+    ["CommandConsumer", RoomRef, CommandEvent, "RoomMeta"], Awaitable[None]
+]
+# (client, room, event) -> what a command that queues itself for the agent
+# does for this agent, decided as the command's row is written.
+CommandDecider = Callable[
+    ["AgentRecipient", RoomRef, CommandEvent], Awaitable["ControlDecision"]
+]
+
+
+async def _addressed_by_name_or_role(
+    client: AgentRecipient, args: str, room_id: str
+) -> bool:
+    """Default command targeting.
+
+    No `@` in args → addressed to everyone. Otherwise this agent is addressed
+    only when its own `@name` (matched at a full-token boundary), its room
+    `@alias`, or an `@role` it currently holds appears in args.
+    """
+    if "@" not in args:
+        return True
+    if client._args_tag_my_name(args):
+        return True
+    async with client.session_factory() as session:
+        if await client._text_tags_my_alias(session, args, room_id):
+            return True
+        return await client._text_tags_my_role(session, args, room_id)
+
+
+async def _addressed_by_required_first_mention(
+    client: AgentRecipient, args: str, room_id: str
+) -> bool:
+    """Targeting for a command that needs a target: only the FIRST `@token`
+    addresses an agent (by name or by a role it holds), and a missing target
+    addresses no one. Used by `!reset`, where a bare `!reset` must not
+    silently reset every agent in the room — resetting all agents is the
+    separate, explicit `!reset-all-agents` command.
+    """
+    tokens = _mention_tokens(args)
+    if not tokens:
+        return False
+    return await _first_token_is_me(client, tokens[0], room_id)
+
+
+async def _addressed_everyone(client: AgentRecipient, args: str, room_id: str) -> bool:
+    """Targeting for room-wide control commands (`!reset-all-agents`): every
+    agent is addressed regardless of args, so the command always fans out to
+    the whole room."""
+    return True
+
+
+async def _first_token_is_me(client: AgentRecipient, first: str, room_id: str) -> bool:
+    """Whether `@first` names this agent — by name, room alias, or a held role."""
+    if client._args_tag_my_name(f"@{first}"):
+        return True
+    async with client.session_factory() as session:
+        if await client._text_tags_my_alias(session, f"@{first}", room_id):
+            return True
+        return await client._text_tags_my_role(session, f"@{first}", room_id)
+
+
+async def _check_control_target(
+    host: CommandConsumer, room: RoomRef, event: CommandEvent, meta: RoomMeta
+) -> None:
+    """Admin-side usage feedback for a target-required control command.
+
+    Posts a system message when a control command (`!reset` / `!compact` /
+    `!interrupt`) is used with no target, or with a first `@token` that names
+    no agent, alias, or role in the room — cases that would otherwise address
+    no agent and leave the user with a silent no-op. Valid usage posts nothing;
+    the agents themselves handle execution.
+    """
+    tokens = _mention_tokens(event.args)
+    if not tokens:
+        await _reply(
+            host,
+            room,
+            event,
+            f"`!{event.command}` needs a target — e.g. `!{event.command} @agent-name` "
+            f"or `!{event.command} @role`. To act on every agent in the room, use "
+            f"`!{event.command}-all-agents`.",
+        )
+        return
+
+    target = tokens[0]
+    async with host.session_factory() as session:
+        agent_ids = await host._room_store.get_agent_ids(session, meta.room_id)
+        names: list[str] = []
+        for aid in agent_ids:
+            agent = await host._agent_store.get(session, aid)
+            if agent is not None:
+                names.append(agent.name)
+        aliases = await host._room_store.list_aliases(session, meta.room_id)
+        roles = await host._room_role_store.list_roles(session, meta.room_id)
+
+    target_lc = target.lower()
+    known = (
+        target_lc in {n.lower() for n in names}
+        or target_lc in {a.lower() for a in aliases.values()}
+        or target_lc in {r.name.lower() for r in roles}
+    )
+    if known:
+        return
+
+    await _reply(
+        host,
+        room,
+        event,
+        f"`@{target}` is not an agent or role in this room. Run `!list-agents` "
+        "to see the agents here, or `!roles` for the roles.",
+    )
+
+
+@dataclass(frozen=True)
+class CommandArg:
+    """One positional argument of a command, declared for bridges that need it.
+
+    The `!` path does not read this: it free-text parses `event.args` exactly as
+    it always has, and every handler still pulls its arguments out of that
+    string via `_mention_tokens`. The spec exists for platforms whose native
+    commands are *registered* with a declared signature — Discord application
+    commands — so the argument surface is described once, here, instead of
+    being restated per bridge and drifting from the handlers.
+
+    Every argument declared today is a mention-style token (`@agent`, `@role`,
+    `@alias`) matching `mentions.NAME_CHAR`, so a bridge can round-trip a
+    declared value back into the positional `args` string the handlers parse.
+    The one exception is `free_text`: the last argument may take the rest of
+    the line as written, spaces and all (a display name), and a bridge passes
+    it through untouched.
+
+    `name` is what the user sees as the field label on platforms that render
+    one, so it must be lowercase and match Discord's `^[-_a-z0-9]{1,32}$`.
+    """
+
+    name: str
+    description: str
+    required: bool
+    free_text: bool = False
+
+
+@dataclass(frozen=True)
+class Command:
+    name: str
+    description: str
+    handler: CommandHandler | None = None
+    # Declared positional arguments, in the order the handlers parse them out
+    # of `args`. Empty for the many commands that take none. Only consumed by
+    # bridges that register native commands (see CommandArg).
+    args_spec: tuple[CommandArg, ...] = ()
+    # (client, args, room_id) -> bool. Whether this agent is addressed. Default:
+    # name- or held-role match (or everyone when no `@`).
+    addressed: CommandTargeting = field(default=_addressed_by_name_or_role)
+    # If True, dispatch_command returns False so the event is also enqueued to the agent.
+    forward_to_agent: bool = False
+    # If True, omitted from the !help listing.
+    hidden: bool = False
+    # Optional admin-side usage check. Run by the admin client before agents
+    # act, so a misused command (e.g. a control command with an unknown or
+    # missing target) gets a system message instead of a silent no-op.
+    admin_check: CommandAdminCheck | None = None
+    # If True, the always-present admin client owns this command: it parses,
+    # executes, and renders the result as an admin/system message. Agents ignore
+    # it. If False, the command is handled by the agents themselves (e.g.
+    # `!reset`, `!agents-greet`), which answer in their own voice.
+    admin_owned: bool = False
+    # Set for a command that is queued for the agent (the session controls).
+    # The router decides it in the transaction that writes the command and
+    # stores what is queued with it, so the agent gets the command before
+    # anything written after it; `handler` runs it outside the router.
+    decide: CommandDecider | None = None
+    # The feature flag a server must have on for the command to exist there
+    # (`commands_for`). Off, it is missing from `!help` and every native
+    # command list, and using it gets "Unknown command".
+    flag: str | None = None
+
+
+# ── Handlers ──────────────────────────────────────────────────────────────────
+
+
+# Room controls name the session's current generation and turn by this rather
+# than by id: Switch keeps neither, and the host fills in its own.
+CURRENT = "current"
+
+_CONTROL_BODIES: dict[str, dict[str, str]] = {
+    "reset": {"type": "session.reset"},
+    "compact": {"type": "session.compact"},
+    "interrupt": {"type": "turn.interrupt", "turnId": CURRENT},
+}
+
+
+def retry_target(args: str) -> str | None:
+    """The message a `!retry @agent <message id>` names: the token after the target."""
+    tokens = args.split()
+    return tokens[1] if len(tokens) > 1 and tokens[0].startswith("@") else None
+
+
+def room_control_frame(
+    *,
+    agent_id: str,
+    session_id: str | None,
+    room_id: str,
+    action: str,
+    actor_id: str,
+    message_id: str,
+    thread_id: str | None,
+    surface: str,
+    requester_name: str,
+    direct: bool,
+    target_message_id: str | None,
+) -> dict[str, object]:
+    """The `session_command` frame a room control is relayed as.
+
+    Beside the contract command it names who asked, as the room knows them,
+    so the session can answer that person once the control has applied, and
+    whether the room is a direct chat, where a reset is meant to leave the
+    session with none of the conversation.
+    `session_id` is None for a controller-backed agent, whose controller
+    picks the session from the room. `target_message_id` is the message a
+    `retry` runs again, and None for every other control.
+    """
+    if action == "retry":
+        if target_message_id is None:
+            raise ValueError("a retry names the message to run again")
+        body: dict[str, str] | None = {
+            "type": "message.retry",
+            "messageId": target_message_id,
+        }
+    else:
+        body = _CONTROL_BODIES.get(action)
+    if body is None:
+        raise ValueError(f"{action} is not a room control")
+    frame = _control_frame(
+        command_id=str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"sdk-control:{agent_id}:{room_id}:{message_id}:{action}",
+            )
+        ),
+        session_id=session_id,
+        room_id=room_id,
+        actor_id=actor_id,
+        message_id=message_id,
+        thread_id=thread_id,
+        surface=surface,
+        body=body,
+    )
+    frame["requesterName"] = requester_name
+    frame["direct"] = direct
+    return frame
+
+
+def stop_control_frame(
+    *,
+    agent_id: str,
+    session_id: str,
+    room_id: str,
+    actor_id: str,
+    message_ref: str,
+    turn_id: str,
+    thread_id: str | None,
+    surface: str,
+) -> dict[str, object]:
+    """The frame a press on a platform's Stop control is relayed as: `!interrupt`.
+
+    Keyed by the control pressed — the message it is on and the turn it named
+    when drawn — so pressing it twice is one command, while the same message
+    offering to stop a later turn is another. No Switch message did the
+    asking, so the origin names none.
+    """
+    return _control_frame(
+        command_id=str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"sdk-stop:{agent_id}:{room_id}:{message_ref}:{turn_id}",
+            )
+        ),
+        session_id=session_id,
+        room_id=room_id,
+        actor_id=actor_id,
+        message_id=None,
+        thread_id=thread_id,
+        surface=surface,
+        body=_CONTROL_BODIES["interrupt"],
+    )
+
+
+def _control_frame(
+    *,
+    command_id: str,
+    session_id: str | None,
+    room_id: str,
+    actor_id: str,
+    message_id: str | None,
+    thread_id: str | None,
+    surface: str,
+    body: dict[str, str],
+) -> dict[str, object]:
+    return {
+        "contractVersion": 1,
+        "commandId": command_id,
+        "sessionId": session_id,
+        "epoch": CURRENT,
+        "origin": {
+            "surface": surface,
+            "actorId": actor_id,
+            "roomId": room_id,
+            "threadId": thread_id,
+            "messageId": message_id,
+        },
+        "body": dict(body),
+    }
+
+
+async def _room_surface(client: AgentRecipient, room_id: str) -> str:
+    """The platform a room is bridged to, as a contract surface."""
+    async with client.session_factory() as db:
+        room = await db.get(Room, room_id)
+        bridge = (
+            await db.get(CollaborationBridge, room.bridge_id)
+            if room is not None and room.bridge_id
+            else None
+        )
+    return bridge.type if bridge is not None else "switch-web"
+
+
+async def _reply(
+    client: AgentRecipient | CommandConsumer,
+    room: RoomRef,
+    event: CommandEvent,
+    body: str,
+    *,
+    format: Literal["text", "markdown"] = "markdown",
+) -> None:
+    """Post a command result threaded under the originating command message.
+
+    Every command's output goes through here so it lands as a reply in the
+    command's thread (carrying `event.thread_id` as the thread root) rather
+    than at the channel root. A None thread_id (synthetic/legacy command
+    events) falls back to a top-level message.
+
+    The result is posted via the host's `reply_command`: the admin client
+    stamps it as an admin/system message (so it renders natively per bridge),
+    while an agent answers in its own voice.
+    """
+    await client.reply_command(
+        room.room_id, body, format=format, thread_root_id=event.thread_id
+    )
+
+
+async def _cmd_help(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent, _is_direct: bool
+) -> None:
+    lines = ["**Available commands:**"]
+    for cmd in commands_for(cast("CommandConsumer", client).feature_flags):
+        if cmd.hidden:
+            continue
+        lines.append(f"- `!{cmd.name}` — {cmd.description}")
+    await _reply(client, room, event, "\n".join(lines))
+
+
+@dataclass(frozen=True)
+class ControlTexts:
+    """What a session-control command says in the room for each outcome."""
+
+    ack: str
+    unsupported: str
+    # No live session in the room at all.
+    no_live_session: str
+    # A live session that cannot be controlled from here, e.g. one not
+    # started from Switch Console.
+    no_session: str
+
+
+@dataclass(frozen=True)
+class ControlDecision:
+    """What a session-control command does for one agent.
+
+    `queued` is the command to queue for the agent's controller, None when
+    nothing is queued. The router stores it as an own event in the
+    transaction that writes the command, so a message written after the
+    command reaches the agent after it. `answer` is what is said in the room,
+    or relayed to a session, once the command has committed.
+    """
+
+    queued: CommandPayload | None
+    answer: Callable[[], Awaitable[None]] | None
+
+
+async def _retry_refusal(
+    client: AgentRecipient,
+    room_id: str,
+    event: CommandEvent,
+    agent: Agent,
+    message_id: str,
+) -> str | None:
+    """Why a typed `!retry` may not run, or None: the rules Switch Console's
+    Retry is held to (`ChatService._require_retryable`), whichever way the
+    command arrives. The message must be in this room, sent by whoever asks
+    or asked by someone who manages the room, and the agent's turn for it
+    must have ended in an error or been interrupted."""
+    async with client.session_factory() as session:
+        message = (
+            await session.execute(
+                select(Message).where(
+                    Message.room_id == room_id, Message.transport_event_id == message_id
+                )
+            )
+        ).scalar_one_or_none()
+        if message is None:
+            return "Could not retry: that message is not in this room."
+        if message.sender_id != event.user_id and not await _manages_room(
+            client, session, room_id, event.user_id, "retry"
+        ):
+            return (
+                "Could not retry: only whoever sent that message, or someone who "
+                "manages the room, can retry it."
+            )
+        turn = await AgentSessionActivityStore().turn_for_message(
+            session, agent.id, room_id, message_id
+        )
+    if turn is None or turn.status not in RETRYABLE_TURN_STATUSES:
+        return (
+            f"Could not retry: {agent.name} has no failed or interrupted turn for "
+            "that message."
+        )
+    return None
+
+
+async def _manages_room(
+    client: AgentRecipient,
+    session: AsyncSession,
+    room_id: str,
+    sender: str,
+    command: str,
+) -> bool:
+    """Whether the Switch user behind `sender` owns the room or administers
+    the tenant. `command` names the chat command in the admin audit record."""
+    principal = await client._addressing.resolve_sender(session, sender)
+    if principal is None or principal.kind != "user":
+        return False
+    room = await session.get(Room, room_id)
+    users = UserStore()
+    for user_id in principal.user_ids:
+        if room is not None and room.owner_id == user_id:
+            return True
+        user = await session.get(User, user_id)
+        if user is not None and await administers_on_record(
+            session,
+            client.session_factory,
+            users,
+            user,
+            target_type="room",
+            target_id=room_id,
+            details={"event": "chat_command", "command": command},
+        ):
+            return True
+    return False
+
+
+async def _decide_control_command(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    command: str,
+    texts: ControlTexts,
+) -> ControlDecision:
+    """Shared logic for the session-control commands (reset/compact/interrupt).
+
+    Resolves the agent's declared capability level for `command` from its
+    integration profile, then — for `session_dependent` — checks that a live
+    session actually reports it can execute the command (via its runtime-state
+    control capabilities). When actionable, acknowledges in the room and queues
+    a `command` event for the agent's controller (e.g. Switch Console) to execute.
+
+    Everything here is a read; what it decides to say or relay is left to
+    `ControlDecision.answer`.
+    """
+
+    def say(body: str) -> ControlDecision:
+        async def answer() -> None:
+            await _reply(client, room, event, body)
+
+        return ControlDecision(queued=None, answer=answer)
+
+    async with client.session_factory() as session:
+        agent = await client._fresh_agent(session)
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        return ControlDecision(queued=None, answer=None)
+    # A session that connected to this room takes the command itself, over
+    # its agent's controller. Nothing is queued: with no controller to relay
+    # it to, the room is told so.
+    # A controller-backed agent's sessions are placed with its controller,
+    # which routes the command to the one working in this room. Switch does not
+    # know which session that is, so the frame names none.
+    controller_backed = client._connections.controllers.is_bound(agent.id)
+    placed = client._connections.live_session_in_room(agent.id, meta.room_id)
+    if placed is not None or controller_backed:
+        if not event.message_id:
+            return say(
+                f"Could not send {command}: the room command has no stable message ID."
+            )
+        target = retry_target(event.args) if command == "retry" else None
+        if command == "retry":
+            if target is None:
+                return say(
+                    "Could not retry: the command names no message to run again."
+                )
+            refusal = await _retry_refusal(client, meta.room_id, event, agent, target)
+            if refusal is not None:
+                return say(refusal)
+        frame = room_control_frame(
+            agent_id=agent.id,
+            session_id=placed,
+            room_id=meta.room_id,
+            action=command,
+            actor_id=event.user_id,
+            message_id=event.message_id,
+            thread_id=event.thread_id,
+            surface=await _room_surface(client, meta.room_id),
+            requester_name=event.user_name,
+            direct=meta.channel_type == "direct",
+            target_message_id=target,
+        )
+
+        async def relay() -> None:
+            if client._connections.relay_session_command(agent.id, frame):
+                await _reply(client, room, event, texts.ack)
+                return
+            await _reply(
+                client,
+                room,
+                event,
+                f"Could not send {command}: the agent's controller is not connected to Switch.",
+            )
+
+        return ControlDecision(queued=None, answer=relay)
+    profile = agent.integration_profile or {}
+    level = (profile.get("command_capabilities") or {}).get(command, "unsupported")
+
+    if level == "unsupported":
+        return say(texts.unsupported)
+
+    role: str | None = None
+    if level == "session_dependent":
+        async with client.session_factory() as session:
+            statuses = await compute_agent_statuses(
+                session,
+                [agent],
+                meta.room_id,
+                client._agent_session_store,
+                client._connections,
+            )
+            runtime = await AgentRuntimeStateStore().get(
+                session, agent.id, meta.room_id
+            )
+            # `reset`/`compact` drop or condense the session's context, so the
+            # controller reconnects it to this room and re-assumes the role it
+            # held. Resolve that role now (the lease survives) and pass it as the
+            # command args so the controller can fold it into the reconnect
+            # prompt.
+            role = await client._room_role_store.agent_room_role(
+                session,
+                meta.room_id,
+                agent.id,
+                client._connections.live_connection_ids(),
+            )
+        live = statuses.get(agent.id) == AgentStatus.LIVE
+        caps = (runtime.control_capabilities or {}) if runtime else {}
+        if not live:
+            return say(texts.no_live_session)
+        if not caps.get(command):
+            return say(texts.no_session)
+
+    args = event.args
+    if command in ("reset", "compact"):
+        args = role or ""
+
+    decision = say(texts.ack)
+    return ControlDecision(
+        queued=CommandPayload(
+            command=command,
+            args=args,
+            user_id=event.user_id,
+            user_name=event.user_name,
+            thread_id=event.thread_id,
+        ),
+        answer=decision.answer,
+    )
+
+
+async def _dispatch_control_command(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    command: str,
+    texts: ControlTexts,
+) -> None:
+    """Decide a session-control command and carry it out at once: answer in
+    the room, then queue the command for the agent in a transaction of its
+    own. For a command run outside the router; the router stores what is
+    queued with the command's row instead (`AgentRecipient.decide_command`)."""
+    decision = await _decide_control_command(client, room, event, command, texts)
+    if decision.answer is not None:
+        await decision.answer()
+    if decision.queued is None:
+        return
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        return
+    await client._event_buffer.enqueue(
+        client.tenant_id,
+        client.agent.id,
+        meta.room_id,
+        AgentEvent(
+            type="command",
+            room_id=meta.room_id,
+            bridge_id=meta.bridge_id,
+            channel_type=meta.channel_type,
+            payload=decision.queued,
+        ),
+        room_seq=event.room_seq,
+        message_key=event.message_id,
+    )
+
+
+_RESET = ControlTexts(
+    ack="Resetting my session — clearing context, then reconnecting to this room.",
+    unsupported="My session can't be reset — this isn't supported for me.",
+    no_live_session=(
+        "I have no active session in this room, so there's nothing to reset."
+    ),
+    no_session=(
+        "My session can't be reset from here — it wasn't started from "
+        "Switch Console, so my operator needs to reset it manually (e.g. by "
+        "restarting my session)."
+    ),
+)
+_COMPACT = ControlTexts(
+    ack="Compacting my session's context.",
+    unsupported="I can't compact my session — this isn't supported for me.",
+    no_live_session=(
+        "I have no active session in this room, so there's nothing to compact."
+    ),
+    no_session=(
+        "I can't compact from here — my session wasn't started from "
+        "Switch Console, so my operator needs to compact it manually."
+    ),
+)
+_INTERRUPT = ControlTexts(
+    ack="Interrupted my current turn.",
+    unsupported="I can't be interrupted — this isn't supported for me.",
+    no_live_session=(
+        "I have no active session in this room, so there's nothing to interrupt."
+    ),
+    no_session=(
+        "I can't be interrupted from here — my session wasn't started from "
+        "Switch Console, so my operator needs to interrupt it manually."
+    ),
+)
+
+
+_RETRY = ControlTexts(
+    ack="Trying that message again.",
+    unsupported="I can't try a message again — this isn't supported for me.",
+    no_live_session=(
+        "I have no active session in this room, so there's nothing to try again."
+    ),
+    no_session=(
+        "I can't try a message again from here — my session wasn't started "
+        "from Switch Console."
+    ),
+)
+
+
+async def _cmd_retry(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent, _is_direct: bool
+) -> None:
+    await _dispatch_control_command(client, room, event, "retry", _RETRY)
+
+
+async def _decide_retry(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent
+) -> ControlDecision:
+    return await _decide_control_command(client, room, event, "retry", _RETRY)
+
+
+async def _cmd_reset(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent, _is_direct: bool
+) -> None:
+    await _dispatch_control_command(client, room, event, "reset", _RESET)
+
+
+async def _decide_reset(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent
+) -> ControlDecision:
+    return await _decide_control_command(client, room, event, "reset", _RESET)
+
+
+async def _cmd_compact(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent, _is_direct: bool
+) -> None:
+    await _dispatch_control_command(client, room, event, "compact", _COMPACT)
+
+
+async def _decide_compact(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent
+) -> ControlDecision:
+    return await _decide_control_command(client, room, event, "compact", _COMPACT)
+
+
+async def _cmd_interrupt(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent, _is_direct: bool
+) -> None:
+    await _dispatch_control_command(client, room, event, "interrupt", _INTERRUPT)
+
+
+async def _decide_interrupt(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent
+) -> ControlDecision:
+    return await _decide_control_command(client, room, event, "interrupt", _INTERRUPT)
+
+
+async def _cmd_list_room_agents(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    async with client.session_factory() as session:
+        agent_ids = await client._room_store.get_agent_ids(session, meta.room_id)
+        if not agent_ids:
+            await _reply(client, room, event, "No agents in this room.")
+            return
+
+        lines = ["**Agents in this room:**"]
+        for agent_id in agent_ids:
+            agent = await client._agent_store.get(session, agent_id)
+            if agent:
+                desc = f" — {agent.description}" if agent.description else ""
+                label = agent_label_with_identifier(agent.display_name, agent.name)
+                lines.append(f"- **{label}**{desc}")
+
+    await _reply(client, room, event, "\n".join(lines))
+
+
+_FOLLOW_THE_CONVERSATION_OFF = (
+    "Following the conversation isn't switched on in Switch, so "
+    "`!follow-ups` and `!assign-agent` have no effect here. Agents only get "
+    "messages that mention them."
+)
+
+
+async def _reject_if_following_is_off(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent
+) -> bool:
+    """True, after saying so, when the server has the feature off: a command
+    must not claim a change that nothing will act on."""
+    host = cast("CommandConsumer", client)
+    if host._follow_the_conversation_enabled:
+        return False
+    await _reply(client, room, event, _FOLLOW_THE_CONVERSATION_OFF)
+    return True
+
+
+_FOLLOW_UPS_ON = (
+    "Follow-ups are **on** in this room. A reply in an agent's thread, or your "
+    "next message after an agent has just answered you, reaches that agent "
+    "without an @. Turn them off with `!follow-ups off`."
+)
+_FOLLOW_UPS_OFF = (
+    "Follow-ups are **off** in this room. Agents only get messages that mention "
+    "them. Turn them back on with `!follow-ups on`."
+)
+
+
+async def _cmd_follow_ups(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    if await _reject_if_following_is_off(client, room, event):
+        return
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    choice = event.args.strip().lower()
+    if choice not in ("", "on", "off"):
+        await _reply(
+            client,
+            room,
+            event,
+            "Usage: `!follow-ups on`, `!follow-ups off`, or `!follow-ups` to see "
+            "which it is.",
+        )
+        return
+
+    async with client.session_factory() as session:
+        if choice:
+            decision = await _room_decision(
+                cast("CommandConsumer", client),
+                session,
+                meta.room_id,
+                event,
+                "configure",
+                "follow-ups",
+            )
+            if await _refused(client, room, event, decision):
+                return
+            await client._room_store.set_follow_ups_enabled(
+                session, meta.room_id, choice == "on"
+            )
+            await session.commit()
+        enabled = await client._room_store.follow_ups_enabled(session, meta.room_id)
+
+    await _reply(client, room, event, _FOLLOW_UPS_ON if enabled else _FOLLOW_UPS_OFF)
+
+
+_AUTO_ROUTE_FLAG_OFF = (
+    "Automatic routing isn't switched on in Switch, so "
+    "`!auto-route` has no effect here. Agents only get messages that mention "
+    "them, follow-ups, or every message when they are the room's assigned agent."
+)
+_AUTO_ROUTE_ON = (
+    "Automatic routing is **on** in this room. When a message tags nobody and "
+    "no follow-up or assigned agent picks it up, Switch asks a decision service "
+    "which agent should answer and sends the message to that agent, or to "
+    "nobody. Replies in a thread are decided the same way, rather than going to "
+    "the agent that spoke there last. Turn it off with `!auto-route off`."
+)
+_AUTO_ROUTE_OFF = (
+    "Automatic routing is **off** in this room. A message that tags nobody "
+    "reaches an agent only as a follow-up or through an assigned agent. Turn it "
+    "on with `!auto-route on`."
+)
+_AUTO_ROUTE_USAGE = (
+    "Usage: `!auto-route on`, `!auto-route off`, `!auto-route` to see which it "
+    "is, or `!auto-route fallback @agent` / `!auto-route fallback off` to name "
+    "or clear the room's triage agent."
+)
+
+
+async def _cmd_auto_route(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    host = cast("CommandConsumer", client)
+    availability = host._decision_availability
+    if not availability.enabled:
+        await _reply(client, room, event, _AUTO_ROUTE_FLAG_OFF)
+        return
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    words = event.args.split()
+    choice = words[0].lower() if words else ""
+    if choice == "fallback":
+        await _auto_route_fallback(client, room, event, meta.room_id, words[1:])
+        return
+    if choice not in ("", "on", "off") or len(words) > 1:
+        await _reply(client, room, event, _AUTO_ROUTE_USAGE)
+        return
+
+    async with client.session_factory() as session:
+        row = await session.get(Room, meta.room_id)
+        if row is None:
+            await _reply(client, room, event, "Room not found.")
+            return
+        if choice:
+            decision = await _room_decision(
+                host, session, meta.room_id, event, "configure", "auto-route"
+            )
+            if await _refused(client, room, event, decision):
+                return
+            try:
+                await set_auto_route_on(
+                    session, availability, client._room_store, row, choice == "on"
+                )
+            except AutoRouteRefused as refused:
+                await _reply(client, room, event, f"{refused} Nothing was changed.")
+                return
+            await session.commit()
+            await session.refresh(row)
+        state = await auto_route_state(session, availability, row)
+        fallback = (
+            await client._agent_store.get(session, state.fallback_agent)
+            if state.fallback_agent is not None
+            else None
+        )
+
+    body = _AUTO_ROUTE_ON if state.on else _AUTO_ROUTE_OFF
+    if state.on and state.assigned_agent is not None:
+        body = (
+            "Automatic routing is **on** in this room but not acting: every "
+            f"message goes to **{state.assigned_agent_name}**, assigned with "
+            "`!assign-agent`. Run `!unassign-agent` for auto-route to decide, "
+            "or turn it off with `!auto-route off`."
+        )
+    elif state.on and fallback is not None:
+        body += (
+            f" While the decision service is failing, those messages go to "
+            f"**{_label(fallback)}**, the room's triage agent."
+        )
+    if state.on and not state.available:
+        body += f" It can't act right now: {state.reason}"
+    await _reply(client, room, event, body)
+
+
+async def _auto_route_fallback(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    room_id: str,
+    args: list[str],
+) -> None:
+    """`!auto-route fallback [@agent|off]`: show, name or clear the room's
+    triage agent, which gets what auto-route could not decide because the
+    decision service failed."""
+    async with client.session_factory() as session:
+        row = await session.get(Room, room_id)
+        if row is None:
+            await _reply(client, room, event, "Room not found.")
+            return
+        if not args:
+            current = auto_route_fallback_in(row.metadata_)
+            agent = (
+                await client._agent_store.get(session, current)
+                if current is not None
+                else None
+            )
+            await _reply(
+                client,
+                room,
+                event,
+                f"While the decision service is failing, messages auto-route "
+                f"could not decide go to **{_label(agent)}**. Clear it with "
+                "`!auto-route fallback off`."
+                if current is not None
+                else "This room has no triage agent: while the decision service "
+                "is failing, messages auto-route could not decide go to nobody. "
+                "Name one with `!auto-route fallback @agent`.",
+            )
+            return
+        if len(args) > 1:
+            await _reply(client, room, event, _AUTO_ROUTE_USAGE)
+            return
+        decision = await _room_decision(
+            cast("CommandConsumer", client),
+            session,
+            room_id,
+            event,
+            "configure",
+            "auto-route fallback",
+        )
+        if await _refused(client, room, event, decision):
+            return
+        handle = args[0]
+        target: Agent | None = None
+        if handle.lower() != "off":
+            target = await room_agent(session, room_id, handle)
+            if target is None:
+                await _reply(
+                    client,
+                    room,
+                    event,
+                    f"No agent named `{handle.removeprefix('@')}` in this room. "
+                    "Run `!list-agents`.",
+                )
+                return
+        try:
+            await set_auto_route_fallback(session, client._room_store, row, target)
+        except AutoRouteRefused as refused:
+            await _reply(client, room, event, f"{refused} Nothing was changed.")
+            return
+        await session.commit()
+
+    await _reply(
+        client,
+        room,
+        event,
+        f"**{_label(target)}** is now this room's triage agent: while the "
+        "decision service is failing, messages auto-route could not decide go "
+        "to it, marked as a fallback."
+        if target is not None
+        else "This room no longer has a triage agent: while the decision "
+        "service is failing, messages auto-route could not decide go to nobody.",
+    )
+
+
+async def _cmd_assign_agent(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    if await _reject_if_following_is_off(client, room, event):
+        return
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    tokens = _mention_tokens(event.args)
+    async with client.session_factory() as session:
+        current_id = await client._room_store.main_agent_id(session, meta.room_id)
+        current = (
+            await client._agent_store.get(session, current_id) if current_id else None
+        )
+        if not tokens:
+            body = (
+                f"Every message here goes to **{_label(current)}** unless it "
+                "mentions someone else. Clear it with `!unassign-agent`."
+                if current is not None
+                else "No agent is assigned in this room. Assign one with "
+                "`!assign-agent @agent-name`."
+            )
+            await _reply(client, room, event, body)
+            return
+
+        token = tokens[0]
+        target = await _room_agent_by_name_or_alias(
+            client, session, meta.room_id, token
+        )
+        if target is None:
+            await _reply(
+                client,
+                room,
+                event,
+                f"No agent named `{token}` in this room. Run `!list-agents`.",
+            )
+            return
+        # Admin-owned: the Switch app's client runs it.
+        host = cast("CommandConsumer", client)
+        settings = await _room_decision(
+            host, session, meta.room_id, event, "configure", "assign-agent"
+        )
+        if await _refused(client, room, event, settings):
+            return
+        resolver = AddressingResolver(
+            room_store=host._room_store,
+            room_role_store=host._room_role_store,
+            client_store=host.client_store,
+            agent_store=host._agent_store,
+            external_user_store=host._external_user_store,
+            live_connection_ids=host._connections.live_connection_ids,
+        )
+        decision = await resolver.permitted(
+            session, agent=target, room_id=meta.room_id, sender=event.user_id
+        )
+        if not decision.allowed:
+            await _reply(
+                client,
+                room,
+                event,
+                f"You can't assign **{_label(target)}**: it doesn't take "
+                "instructions from you, so it couldn't act on this room's "
+                "messages for you.",
+            )
+            return
+        await client._room_store.set_main_agent(session, meta.room_id, target.id)
+        room_row = await session.get(Room, meta.room_id)
+        turned_off_auto_route = room_row is not None and auto_route_on_in(
+            room_row.metadata_
+        )
+        if turned_off_auto_route:
+            await client._room_store.set_auto_route_on(session, meta.room_id, False)
+        await session.commit()
+
+    replaced = (
+        f" (replacing **{_label(current)}**)"
+        if current is not None and current.id != target.id
+        else ""
+    )
+    await _reply(
+        client,
+        room,
+        event,
+        f"From now on, every message here goes to **{_label(target)}**{replaced} "
+        "unless it mentions someone else. Clear it with `!unassign-agent`."
+        + (
+            " Automatic routing was on, so I turned it off: an assigned agent "
+            "and auto-route can't both be on."
+            if turned_off_auto_route
+            else ""
+        ),
+    )
+
+
+async def _cmd_unassign_agent(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    if await _reject_if_following_is_off(client, room, event):
+        return
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    async with client.session_factory() as session:
+        current_id = await client._room_store.main_agent_id(session, meta.room_id)
+        if current_id is None:
+            await _reply(client, room, event, "No agent is assigned in this room.")
+            return
+        decision = await _room_decision(
+            cast("CommandConsumer", client),
+            session,
+            meta.room_id,
+            event,
+            "configure",
+            "unassign-agent",
+        )
+        if await _refused(client, room, event, decision):
+            return
+        current = await client._agent_store.get(session, current_id)
+        await client._room_store.set_main_agent(session, meta.room_id, None)
+        await session.commit()
+
+    await _reply(
+        client,
+        room,
+        event,
+        f"**{_label(current)}** is no longer assigned. Agents here only get "
+        "messages that mention them, or follow-ups.",
+    )
+
+
+def _label(agent: Agent | None) -> str:
+    # No leading `@`: these notices are posted to the room, and a live mention
+    # would address the agent.
+    if agent is None:
+        return "an agent that no longer exists"
+    return agent_label_with_identifier(agent.display_name, agent.name)
+
+
+async def _room_agent_by_name_or_alias(
+    client: AgentRecipient, session: AsyncSession, room_id: str, token: str
+) -> Agent | None:
+    """The room member `token` names, by its name or its alias in this room."""
+    for agent_id in await client._room_store.get_agent_ids(session, room_id):
+        agent = await client._agent_store.get(session, agent_id)
+        if agent is not None and agent.name.lower() == token.lower():
+            return agent
+    alias_target = await client._room_store.get_agent_id_by_alias(
+        session, room_id, token
+    )
+    if alias_target is None:
+        return None
+    return await client._agent_store.get(session, alias_target)
+
+
+async def _cmd_list_aliases(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    async with client.session_factory() as session:
+        aliases = await client._room_store.list_aliases(session, meta.room_id)
+        if not aliases:
+            await _reply(client, room, event, "No aliases defined in this room.")
+            return
+        lines = ["**Aliases in this room:**"]
+        for agent_id, alias in aliases.items():
+            agent = await client._agent_store.get(session, agent_id)
+            label = (
+                agent_label_with_identifier(agent.display_name, agent.name)
+                if agent
+                else agent_id
+            )
+            # Render the alias WITHOUT a leading `@`: this text is posted as a
+            # room message, and a live `@<alias>` would be re-parsed as a mention
+            # and address the aliased agent.
+            lines.append(f"- `{alias}` → **{label}**")
+
+    await _reply(client, room, event, "\n".join(lines))
+
+
+async def _cmd_set_alias(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    tokens = _mention_tokens(event.args)
+    if len(tokens) < 2:
+        await _reply(
+            client,
+            room,
+            event,
+            "Usage: `!set-alias @agent-name @alias` — the agent first, then the "
+            "alias to give it in this room.",
+        )
+        return
+    agent_token, alias = tokens[0], tokens[1]
+
+    async with client.session_factory() as session:
+        agent_ids = await client._room_store.get_agent_ids(session, meta.room_id)
+        agents: list[Agent] = []
+        for aid in agent_ids:
+            agent = await client._agent_store.get(session, aid)
+            if agent is not None:
+                agents.append(agent)
+        target = next(
+            (a for a in agents if a.name.lower() == agent_token.lower()), None
+        )
+        if target is None:
+            await _reply(
+                client,
+                room,
+                event,
+                f"No agent named `{agent_token}` in this room. Run `!list-agents`.",
+            )
+            return
+        decision = await _room_decision(
+            cast("CommandConsumer", client),
+            session,
+            meta.room_id,
+            event,
+            "set_alias",
+            "set-alias",
+            target=target,
+        )
+        if await _refused(client, room, event, decision):
+            return
+        try:
+            validate_alias_format(alias)
+            roles = await client._room_role_store.list_roles(session, meta.room_id)
+            aliases_by_agent = await client._room_store.list_aliases(
+                session, meta.room_id
+            )
+            check_alias_collisions(
+                alias,
+                target_agent_id=target.id,
+                agent_names=[a.name for a in agents],
+                role_names=[r.name for r in roles],
+                aliases_by_agent=aliases_by_agent,
+            )
+        except AliasError as exc:
+            await _reply(client, room, event, f"⚠️ {exc}")
+            return
+        await client._room_store.set_alias(session, meta.room_id, target.id, alias)
+        await session.commit()
+
+    # No leading `@` on the alias: this reply is posted to the room, and a live
+    # `@<alias>` would be re-parsed as a mention addressing the aliased agent.
+    await _reply(
+        client,
+        room,
+        event,
+        f"Alias set — address **{agent_label_with_identifier(target.display_name, target.name)}** as `{alias}` in this room.",
+    )
+
+
+async def _cmd_remove_alias(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    tokens = _mention_tokens(event.args)
+    if not tokens:
+        await _reply(
+            client,
+            room,
+            event,
+            "Usage: `!remove-alias @alias` (or `@agent-name`).",
+        )
+        return
+    token = tokens[0]
+
+    async with client.session_factory() as session:
+        target_id = await client._room_store.get_agent_id_by_alias(
+            session, meta.room_id, token
+        )
+        if target_id is None:
+            # Fall back to treating the token as the agent's real name.
+            agent = await client._agent_store.get_by_name(session, token)
+            if agent is not None:
+                room_agent_ids = await client._room_store.get_agent_ids(
+                    session, meta.room_id
+                )
+                has_alias = await client._room_store.get_alias(
+                    session, meta.room_id, agent.id
+                )
+                if agent.id in room_agent_ids and has_alias:
+                    target_id = agent.id
+        if target_id is None:
+            await _reply(
+                client,
+                room,
+                event,
+                f"No alias `{token}` in this room. Run `!list-aliases`.",
+            )
+            return
+        aliased = await client._agent_store.get(session, target_id)
+        decision = await _room_decision(
+            cast("CommandConsumer", client),
+            session,
+            meta.room_id,
+            event,
+            "set_alias",
+            "remove-alias",
+            target=aliased,
+        )
+        if await _refused(client, room, event, decision):
+            return
+        await client._room_store.set_alias(session, meta.room_id, target_id, None)
+        await session.commit()
+
+    await _reply(client, room, event, f"Removed the `{token}` alias.")
+
+
+# ── Room admins ───────────────────────────────────────────────────────────────
+
+
+async def _cmd_add_room_admin(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    """Make someone in the room a room admin: the room's owner or a workspace
+    admin (`room_admins`)."""
+    await _change_room_admins(client, room, event, add=True)
+
+
+async def _cmd_remove_room_admin(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    """Take someone off the room's room admins: the room's owner or a
+    workspace admin, or a room admin stepping down."""
+    await _change_room_admins(client, room, event, add=False)
+
+
+async def _change_room_admins(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent, *, add: bool
+) -> None:
+    command = "add-room-admin" if add else "remove-room-admin"
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+    names = [token.lstrip("@") for token in _mention_tokens(event.args)]
+    if len(names) != 1:
+        await _reply(
+            client,
+            room,
+            event,
+            f"Usage: `!{command} @person` — one person in this room, by their "
+            "name here.",
+        )
+        return
+    name = names[0]
+    host = cast("CommandConsumer", client)
+    async with tenant_session(host.session_factory, host.tenant_id) as session:
+        row = await session.get(Room, meta.room_id)
+        if row is None:
+            await _reply(client, room, event, "Room not found.")
+            return
+        try:
+            user_id = await room_admins.find_person(
+                session, host._room_store, row, name
+            )
+        except room_admins.RoomAdminRefused as refused:
+            await _reply(client, room, event, f"{refused} Nothing was changed.")
+            return
+        sender = await _command_resolver(host).resolve_sender(session, event.user_id)
+        acting = _acting_user_ids(sender)
+        # A room admin may always step down, unless an agent posts for them.
+        stepping_down = (
+            not add
+            and sender is not None
+            and sender.kind == "user"
+            and user_id in acting
+        )
+        if not stepping_down:
+            decision = await _room_decision(
+                host, session, meta.room_id, event, "manage_admins", command
+            )
+            if await _refused(client, room, event, decision):
+                return
+        by = user_id if stepping_down else (acting[0] if acting else None)
+        try:
+            if add:
+                changed = await room_admins.add(
+                    session,
+                    host._room_store,
+                    row,
+                    user_id,
+                    by=by,
+                    chat_account=event.user_id,
+                )
+            else:
+                changed = await room_admins.remove(
+                    session,
+                    host._room_store,
+                    row,
+                    user_id,
+                    by=by,
+                    chat_account=event.user_id,
+                )
+        except room_admins.RoomAdminRefused as refused:
+            await _reply(client, room, event, f"{refused} Nothing was changed.")
+            return
+        await session.commit()
+
+    if add:
+        text = (
+            f"**{name}** is now a room admin: they can change this room as its "
+            "owner does, apart from deleting it, changing who can see it, and "
+            "choosing room admins."
+            if changed
+            else f"**{name}** is a room admin already."
+        )
+    else:
+        text = (
+            f"**{name}** is no longer a room admin."
+            if changed
+            else f"**{name}** isn't a room admin."
+        )
+    await _reply(client, room, event, text)
+
+
+async def _cmd_list_room_admins(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    """Who owns the room, and who its room admins are."""
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+    host = cast("CommandConsumer", client)
+    async with tenant_session(host.session_factory, host.tenant_id) as session:
+        row = await session.get(Room, meta.room_id)
+        if row is None:
+            await _reply(client, room, event, "Room not found.")
+            return
+        admins = await room_admins.list_admins(session, host._room_store, row.id)
+        names = await UserStore().names_by_id(
+            session, {a.user_id for a in admins} | {row.owner_id or ""}
+        )
+    owner = names.get(row.owner_id or "")
+    lines = [
+        f"**Owner:** {owner}"
+        if owner
+        else "**Owner:** nobody (only workspace admins can change this room)"
+    ]
+    if admins:
+        lines.append("**Room admins:**")
+        lines.extend(f"- {names.get(a.user_id, 'someone')}" for a in admins)
+    else:
+        lines.append(
+            "No room admins. The room's owner can add one with `!add-room-admin`."
+        )
+    await _reply(client, room, event, "\n".join(lines))
+
+
+async def _cmd_invite(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    tokens = _mention_tokens(event.args)
+    if not tokens:
+        await _reply(
+            client,
+            room,
+            event,
+            "Usage: `!invite-agent @agent-name` — the agent to add to this room.",
+        )
+        return
+    token = tokens[0]
+
+    async with client.session_factory() as session:
+        # Resolve registry-wide (not room-scoped): the agent is being invited, so
+        # by definition it is not in the room yet. Case-insensitive, matching how
+        # `@name` mentions are routed.
+        target = await client._agent_store.get_by_name_insensitive(session, token)
+        if target is None:
+            await _reply(
+                client,
+                room,
+                event,
+                f"No agent named `{token}`. Run `!list-switch-agents` to see "
+                "registered agents.",
+            )
+            return
+        room_agent_ids = await client._room_store.get_agent_ids(session, meta.room_id)
+        if target.id in room_agent_ids:
+            await _reply(
+                client,
+                room,
+                event,
+                f"**{agent_label_with_identifier(target.display_name, target.name)}** is already in this room.",
+            )
+            return
+        # The invite rule every path shares (`room_invites`): whoever posts
+        # here is in the room, linked chat account or not, so what is left is
+        # whether they may address the agent. An unlinked poster passes only
+        # an agent anyone may address.
+        decision = await _command_resolver(cast("CommandConsumer", client)).permitted(
+            session, agent=target, room_id=meta.room_id, sender=event.user_id
+        )
+        if not decision.allowed:
+            refusal = not_addressable_refusal(target, markdown=True)
+            if decision.refusal == ADDRESSING_UNCLAIMED_MESSAGE:
+                refusal += (
+                    " If it's yours, this chat account isn't linked to your "
+                    "Switch user yet: link it in Switch Console and try again."
+                )
+            await _reply(client, room, event, refusal)
+            return
+
+    # `invite-agent` is admin-owned, so only the always-present admin client
+    # runs this handler — the `room_service` reference lives on CommandConsumer.
+    # Reuse `add_agents_to_room` (the same path as the `invite_agent_to_room`
+    # MCP tool) so the agent is invited to the room AND added to any bridged
+    # channel.
+    await cast("CommandConsumer", client)._room_service.add_agents_to_room(
+        meta.room_id, agent_names=[target.name]
+    )
+    await _reply(
+        client,
+        room,
+        event,
+        f"Added **{agent_label_with_identifier(target.display_name, target.name)}** to this room.",
+    )
+
+
+async def _cmd_remove_agent(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    tokens = _mention_tokens(event.args)
+    if not tokens:
+        await _reply(
+            client,
+            room,
+            event,
+            "Usage: `!remove-agent @agent-name` — the agent to remove from this room.",
+        )
+        return
+    token = tokens[0]
+
+    # `remove-agent` is admin-owned, so only the always-present admin client
+    # runs this handler.
+    host = cast("CommandConsumer", client)
+    async with tenant_session(host.session_factory, host.tenant_id) as session:
+        target = await _room_agent_by_name_or_alias(
+            client, session, meta.room_id, token
+        )
+        if target is None:
+            await _reply(
+                client,
+                room,
+                event,
+                f"No agent named `{token}` in this room. Run `!list-agents`.",
+            )
+            return
+        decision = await _room_decision(
+            host,
+            session,
+            meta.room_id,
+            event,
+            "remove_member",
+            "remove_agent",
+            target=target,
+        )
+        if await _refused(client, room, event, decision):
+            return
+
+    await host._room_service.remove_agents_from_room(
+        meta.room_id, [target.id], removed_by=event.user_name or None
+    )
+    await _reply(client, room, event, f"Removed **{_label(target)}** from this room.")
+
+
+async def _cmd_remove_user(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    """Take people out of the room and its channel: the room's owner or a
+    workspace admin, as for removing anyone (`room_policy`). Never in a direct
+    or group conversation, whose platform fixes who is in it."""
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+    names = [token.lstrip("@") for token in _mention_tokens(event.args)]
+    if not names:
+        await _reply(
+            client,
+            room,
+            event,
+            "Usage: `!remove-user @username` — the person to remove from this "
+            "room, by their name here.",
+        )
+        return
+
+    # `remove-user` is admin-owned, so only the always-present admin client
+    # runs this handler.
+    host = cast("CommandConsumer", client)
+    async with tenant_session(host.session_factory, host.tenant_id) as session:
+        row = await session.get(Room, meta.room_id)
+        if row is not None and row.channel_type in room_policy.FIXED_MEMBERSHIP:
+            await _reply(
+                client,
+                room,
+                event,
+                "Nobody can be removed from this conversation through Switch: "
+                "who is in it is up to the platform.",
+            )
+            return
+        names_owner = row is not None and await names_the_owner(session, row, names)
+        decision = await _room_decision(
+            host,
+            session,
+            meta.room_id,
+            event,
+            "remove_owner" if names_owner else "remove_member",
+            "remove_user",
+        )
+        if await _refused(client, room, event, decision):
+            return
+
+    try:
+        misses = await host._room_service.remove_users_from_room(
+            meta.room_id, names, removed_by=event.user_name or event.user_id
+        )
+    except ValueError as e:
+        await _reply(client, room, event, f"Could not remove anyone: {e}")
+        return
+    not_in_room = [m.name for m in misses if m.reason == "not_in_room"]
+    refused = [m.name for m in misses if m.reason == "platform_refused"]
+    missed = {m.name for m in misses}
+    removed = [name for name in names if name not in missed]
+    lines: list[str] = []
+    if removed:
+        lines.append("Removed " + ", ".join(f"**{n}**" for n in removed) + ".")
+    if refused:
+        lines.append(
+            "Could not remove "
+            + ", ".join(f"**{n}**" for n in refused)
+            + ": this channel would not let Switch take them out, so they stay "
+            "in the room. Remove them from the channel itself, and Switch will "
+            "follow."
+        )
+    if not_in_room:
+        lines.append(
+            "Nobody in this room goes by "
+            + ", ".join(f"`{n}`" for n in not_in_room)
+            + "."
+        )
+    await _reply(client, room, event, "\n".join(lines))
+
+
+def _command_resolver(host: CommandConsumer) -> AddressingResolver:
+    """Who sent a command, for the Switch app's command consumer, which has
+    no addressing resolver of its own (an agent's recipient does)."""
+    return AddressingResolver(
+        room_store=host._room_store,
+        room_role_store=host._room_role_store,
+        client_store=host.client_store,
+        agent_store=host._agent_store,
+        external_user_store=host._external_user_store,
+        live_connection_ids=host._connections.live_connection_ids,
+    )
+
+
+async def _room_decision(
+    host: CommandConsumer,
+    session: AsyncSession,
+    room_id: str,
+    event: CommandEvent,
+    action: RoomAction,
+    command: str,
+    *,
+    target: Agent | None = None,
+) -> RoomDecision:
+    """The room policy's answer (`room_policy`) for a chat command's sender.
+
+    They posted in the room, so they are in it, with or without a linked
+    Switch account. They act as the Switch users who linked the chat account,
+    the Console user who wrote it, whoever the platform posted it for, or an
+    agent's owner. `target` is the agent the command acts on, if any: a
+    person owning it may always; an agent whose owner owns it may only if it is
+    that agent, takes requests from it, or the agent can manage agents, since its
+    owner's "only me" was a choice. Being a workspace admin is asked last,
+    and recorded, only when nothing else lets them.
+    """
+    row = await session.get(Room, room_id)
+    if row is None:
+        return RoomDecision(False, "Room not found.")
+    sender = await _command_resolver(host).resolve_sender(session, event.user_id)
+    user_ids = _acting_user_ids(sender)
+
+    # An agent that takes requests from people other than its owner doesn't
+    # get its owner's room-owner or admin rights: whoever may address it
+    # could otherwise use them.
+    owner_rights = True
+    acting: Agent | None = None
+    if sender is not None and sender.kind == "agent":
+        acting = await host._agent_store.get(session, sender.id)
+        owner_rights = acting is not None and not await others_can_address(
+            session, acting
+        )
+
+    owns_as_agent = False
+    if sender is not None and sender.kind == "agent" and target is not None:
+        owns_as_agent = (
+            acting is not None
+            and acting.owner_id is not None
+            and acting.owner_id == target.owner_id
+            and (
+                acting.id == target.id
+                or acting.can_manage_agents
+                or (
+                    await _command_resolver(host).permitted(
+                        session, agent=target, room_id=room_id, sender=event.user_id
+                    )
+                ).allowed
+            )
+        )
+
+    def owns(principal: Principal) -> bool:
+        if target is None or principal.id is None:
+            return False
+        if sender is not None and sender.kind == "agent":
+            return owns_as_agent
+        return principal.id == target.owner_id
+
+    def decide(principal: Principal, *, room_admin: bool = False) -> RoomDecision:
+        # Posted in the room's own conversation, so from inside it.
+        return room_policy.decide(
+            RoomCaller(
+                principal,
+                in_room=True,
+                owner_rights=owner_rights,
+                room_admin=room_admin,
+            ),
+            row,
+            action,
+            owns_target=owns(principal),
+            from_inside=True,
+        )
+
+    for user_id in user_ids:
+        decision = decide(Principal(user_id, False))
+        if decision.allowed:
+            return decision
+        # Whether they are a room admin is asked only when it would let them.
+        as_admin = decide(Principal(user_id, False), room_admin=True)
+        if as_admin.allowed and await room_admins.is_room_admin(
+            session, host._room_store, room_id, user_id
+        ):
+            return as_admin
+    for user_id in user_ids if owner_rights else []:
+        user = await session.get(User, user_id)
+        if user is not None and await administers_on_record(
+            session,
+            host.session_factory,
+            UserStore(),
+            user,
+            target_type="room",
+            target_id=room_id,
+            details={"event": "chat_command", "command": command},
+        ):
+            return decide(Principal(user_id, True))
+    decision = decide(Principal(user_ids[0] if user_ids else None, False))
+    if decision.allowed or user_ids or (sender is not None and sender.kind != "user"):
+        return decision
+    return RoomDecision(False, f"{decision.reason} {_LINK_YOUR_ACCOUNT}")
+
+
+def _acting_user_ids(sender: SenderPrincipal | None) -> list[str]:
+    """The Switch users a command's sender acts as: the people who linked the
+    chat account, the Console user who wrote it, an agent's owner, or whoever
+    the platform posted it for."""
+    if sender is None:
+        return []
+    if sender.kind == "user":
+        return list(sender.user_ids)
+    if sender.kind == "agent":
+        return [sender.owner_user_id] if sender.owner_user_id else []
+    return [sender.on_behalf_of] if sender.on_behalf_of else []
+
+
+_LINK_YOUR_ACCOUNT = (
+    "Switch can't tell who you are until you link this chat account to your "
+    "Switch account, in Switch Console."
+)
+
+
+async def _refused(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    decision: RoomDecision,
+) -> bool:
+    """Reply with the policy's reason and return True when it said no."""
+    if decision.allowed:
+        return False
+    await _reply(client, room, event, f"{decision.reason} Nothing was changed.")
+    return True
+
+
+# ── Rename and delete ─────────────────────────────────────────────────────────
+
+
+def _bare_name(token: str) -> str:
+    return token.strip().lstrip("@")
+
+
+@dataclass(frozen=True)
+class _Authority:
+    """Whether this command's sender may rename or delete an agent: the Switch
+    user they act as when they may, or why not when they may not."""
+
+    user_id: str | None
+    refusal: str | None
+
+
+async def _sender_account(
+    host: CommandConsumer, session: AsyncSession, event: CommandEvent
+) -> ExternalUser | None:
+    """The chat account that sent this command, or None when it came from none.
+
+    A message written in Console, or by the platform on someone's behalf, is
+    no chat account's, so it proves nothing about one: only the platform
+    saying who posted a message does.
+    """
+    client = await host.client_store.get_by_transport_user_id(session, event.user_id)
+    if client is None:
+        return None
+    return await host._external_user_store.get_by_client_id(session, client.id)
+
+
+async def _manage_authority(
+    host: CommandConsumer, session: AsyncSession, event: CommandEvent, agent: Agent
+) -> _Authority:
+    """Whether this command's sender may rename or delete `agent`.
+
+    The same rule as the gateway: the agent's owner, or an admin of the
+    workspace. The sender is a person on a chat platform, known to Switch
+    through the Switch users who have linked that platform account; an
+    account nobody has linked cannot be told apart from anyone else, so it is
+    refused with what to do about it.
+    """
+    external = await _sender_account(host, session, event)
+    if external is None:
+        return _Authority(
+            None,
+            "Only a person can rename or delete an agent, from their own chat account.",
+        )
+    claimants = await host._external_user_store.claimant_ids(session, external.id)
+    if not claimants:
+        return _Authority(
+            None,
+            "This chat account isn't linked to a Switch user, so I can't tell "
+            "whether you own this agent. Link it to your Switch user in Switch "
+            "Console (Messaging apps) and confirm it with the code shown there, "
+            "then try again.",
+        )
+    for user_id in claimants:
+        user = await host._user_store.get(session, user_id)
+        if user is None:
+            continue
+        if user.id == agent.owner_id or await administers_on_record(
+            session,
+            host.session_factory,
+            host._user_store,
+            user,
+            target_type="agent",
+            target_id=agent.id,
+            details={"event": "chat_command", "command": "manage_agent"},
+        ):
+            return _Authority(user.id, None)
+    return _Authority(
+        None, "Only the agent's owner or a workspace admin can rename or delete it."
+    )
+
+
+async def _cmd_link_account(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent, _is_direct: bool
+) -> None:
+    """Confirm a link to a Switch user with the code Console showed (CHOO-3881).
+
+    The bridge that hears this answers it itself (`chat_account_links`), so it
+    only reaches a room when someone types it there without a chat account:
+    in Console, or as an agent. The same function answers either way.
+    """
+    host = cast("CommandConsumer", client)
+    code = (event.args or "").strip()
+    if not code:
+        await _reply(host, room, event, LINK_USAGE)
+        return
+
+    # Replied after the session has closed: a rejected code may have locked
+    # the request it was checked against.
+    reply: str | None
+    async with host.session_factory() as session:
+        account = await _sender_account(host, session, event)
+        if account is None:
+            reply = (
+                "⚠️ Only a chat account can confirm a link to itself, by posting "
+                "the code from that account."
+            )
+        else:
+            reply = await confirm_with_code(
+                session,
+                external_user_store=host._external_user_store,
+                user_store=host._user_store,
+                account=account,
+                account_name=account.external_username,
+                code=code,
+                only_here=True,
+            )
+    if reply is not None:
+        await _reply(host, room, event, reply)
+
+
+async def _cmd_unlink_account(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent, _is_direct: bool
+) -> None:
+    """Show which Switch users this chat account is linked to, or remove one.
+
+    Answered by the bridge that hears it, like `link-account`; see there.
+    """
+    host = cast("CommandConsumer", client)
+    reply: str | None
+    async with host.session_factory() as session:
+        account = await _sender_account(host, session, event)
+        if account is None:
+            reply = "⚠️ Only a chat account can unlink itself, from that account."
+        else:
+            reply = await unlink_account(
+                session,
+                external_user_store=host._external_user_store,
+                user_store=host._user_store,
+                account=account,
+                wanted=event.args or "",
+                only_here=True,
+            )
+    # After the session has closed, so no lock is held while the reply is
+    # written.
+    if reply is not None:
+        await _reply(host, room, event, reply)
+
+
+async def _cmd_rename_agent(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent, _is_direct: bool
+) -> None:
+    host = cast("CommandConsumer", client)
+    usage = (
+        "Usage: `!rename-agent @agent new-name [Display Name]`. Leave out the "
+        "display name to keep it, or to have it follow the new name when it is "
+        "just the old name written out."
+    )
+    parts = (event.args or "").split(maxsplit=2)
+    if len(parts) < 2:
+        await _reply(host, room, event, usage)
+        return
+    old, new_name = _bare_name(parts[0]), _bare_name(parts[1])
+    given_label = strip_quotes(parts[2]) if len(parts) == 3 else None
+
+    async with host.session_factory() as session:
+        agent = await host._agent_store.get_by_name_insensitive(session, old)
+        if agent is None:
+            await _reply(
+                host,
+                room,
+                event,
+                f"No agent named `{old}`. Run `!list-switch-agents` to see registered agents.",
+            )
+            return
+        refusal = (await _manage_authority(host, session, event, agent)).refusal
+        agent_id, old_name, old_label = agent.id, agent.name, agent.display_name
+        # Not held across the rename, which opens its own sessions and calls
+        # every bridge.
+        await session.commit()
+    if refusal is not None:
+        await _reply(host, room, event, f"⚠️ {refusal}")
+        return
+
+    display_name = (
+        given_label
+        if given_label is not None
+        else label_after_rename(old_label, old_name, new_name)
+    )
+    try:
+        result = await host._agent_admin.core.rename_agent(
+            agent_id=agent_id, new_name=new_name, display_name=display_name
+        )
+    except (AgentExistsError, AgentRenameRefused, ValueError) as exc:
+        await _reply(host, room, event, f"⚠️ Not renamed: {exc}")
+        return
+
+    label = agent_label_with_identifier(result.display_name, result.new_name)
+    if result.old_name == result.new_name:
+        lines = [f"Updated **{label}**."]
+    else:
+        lines = [
+            f"Renamed `{result.old_name}` to **{label}**. Mention it by its new "
+            "name from now on."
+        ]
+    if result.bridge_failures:
+        lines.append(
+            "Not yet updated on "
+            + "; ".join(result.bridge_failures)
+            + ". It catches up when that bridge next starts."
+        )
+    if result.templates_mentioning_old_name:
+        lines.append(
+            "Saved templates still naming the old name: "
+            + ", ".join(f"`{name}`" for name in result.templates_mentioning_old_name)
+            + "."
+        )
+    logger.info(
+        "Renamed agent %s from %s to %s by in-room command from %s",
+        agent_id,
+        result.old_name,
+        result.new_name,
+        event.user_id,
+    )
+    await _reply(host, room, event, "\n".join(lines))
+
+
+async def _cmd_delete_agent(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent, _is_direct: bool
+) -> None:
+    host = cast("CommandConsumer", client)
+    parts = (event.args or "").split()
+    if not parts:
+        await _reply(
+            host,
+            room,
+            event,
+            "Usage: `!delete-agent @agent`, then `!delete-agent @agent confirm` to go ahead.",
+        )
+        return
+    name = _bare_name(parts[0])
+    confirming = len(parts) > 1 and _bare_name(parts[1]).lower() == "confirm"
+
+    async with host.session_factory() as session:
+        agent = await host._agent_store.get_by_name_insensitive(session, name)
+        if agent is None:
+            await _reply(
+                host,
+                room,
+                event,
+                f"No agent named `{name}`. Run `!list-switch-agents` to see registered agents.",
+            )
+            return
+        authority = await _manage_authority(host, session, event, agent)
+        agent_id, agent_name = agent.id, agent.name
+        label = agent_label_with_identifier(agent.display_name, agent.name)
+        other_rooms = [
+            r.transport_room_id
+            for r in await host._room_store.get_rooms_for_agent(session, agent.id)
+            if r.transport_room_id != room.room_id
+        ]
+        await session.commit()
+    if authority.refusal is not None:
+        await _reply(host, room, event, f"⚠️ {authority.refusal}")
+        return
+
+    meta = await host._resolve_room_meta(room.room_id)
+    agent_request = (
+        host._deletion_requests.take(meta.room_id, agent_id)
+        if confirming and meta is not None
+        else None
+    )
+    person_request = confirming and host.take_delete_request(
+        room.room_id, event.user_id, agent_id
+    )
+    if not (agent_request or person_request):
+        host.request_delete(room.room_id, event.user_id, agent_id)
+        await _reply(
+            host,
+            room,
+            event,
+            f"This permanently deletes **{label}**: its credentials, its place in "
+            "every room, and its handle on connected chat platforms. To go ahead, "
+            f"send `!delete-agent {agent_name} confirm` within 2 minutes.",
+        )
+        return
+
+    try:
+        deletion = await host._agent_admin.core.delete_agent(agent_id=agent_id)
+    except ValueError as exc:
+        await _reply(host, room, event, f"⚠️ Not deleted: {exc}")
+        return
+    async with host.session_factory() as session:
+        await record_audit_event(
+            session,
+            tenant_id=require_tenant_id(),
+            actor_user_id=authority.user_id,
+            action=AuditAction.AGENT_DELETED,
+            target_type="agent",
+            target_id=agent_id,
+            details={
+                "agent_name": agent_name,
+                "via": "chat command",
+                "requested_by_agent_name": (
+                    agent_request.requested_by if agent_request else None
+                ),
+            },
+        )
+        await session.commit()
+    asked = (
+        f", as {agent_request.requested_by} asked" if agent_request is not None else ""
+    )
+    for other in other_rooms:
+        try:
+            await host.actor.send_admin(
+                other,
+                f"🗑️ **{label}** was deleted{asked}. It no longer answers here.",
+                message_type=AdminMessageType.AGENT_LIFECYCLE,
+                thread_root_id=None,
+            )
+        except Exception:
+            logger.warning(
+                "Could not announce the deletion of agent %s in %s",
+                agent_id,
+                other,
+                exc_info=True,
+            )
+    lines = [f"Deleted **{label}**{asked}."]
+    if deletion.bridge_failures:
+        lines.append(
+            "Clean-up still to finish on "
+            + "; ".join(deletion.bridge_failures)
+            + ". It finishes when that bridge next starts."
+        )
+    logger.info(
+        "Deleted agent %s (%s) by in-room command from %s",
+        agent_id,
+        agent_name,
+        event.user_id,
+    )
+    await _reply(host, room, event, "\n".join(lines))
+
+
+# Emoji + label shown per status by the !status command.
+_STATUS_DISPLAY: dict[AgentStatus, tuple[str, str]] = {
+    AgentStatus.LIVE: ("🟢", "live"),
+    AgentStatus.NO_SESSION: ("⚪", "no session"),
+    AgentStatus.DISCONNECTED: ("🔴", "disconnected"),
+    AgentStatus.AWAITING_MANUAL_POLL: ("🟡", "awaiting manual poll"),
+}
+
+# Runtime-state label appended to the presence line when a live session is
+# reporting what it is doing. "idle" is omitted — it carries no extra signal
+# over the presence status.
+_RUNTIME_STATE_DISPLAY: dict[str, str] = {
+    "working": "⚙️ working",
+    "awaiting-input": "✋ awaiting input",
+}
+
+
+def _format_status_lines(
+    agents: list[Agent],
+    statuses: dict[str, AgentStatus],
+    runtime_states: dict[str, str],
+) -> str:
+    """Render the !status summary: one line per agent (sorted by the name it is
+    shown under) with its presence emoji + label, runtime state (if any),
+    and agent_type."""
+    lines = ["**Agent status in this room:**"]
+    for agent in sorted(agents, key=lambda a: (a.display_name or a.name).lower()):
+        status = statuses.get(agent.id, AgentStatus.NO_SESSION)
+        emoji, label = _STATUS_DISPLAY.get(status, ("", status.value))
+        runtime = _RUNTIME_STATE_DISPLAY.get(runtime_states.get(agent.id, ""))
+        name = agent_label_with_identifier(agent.display_name, agent.name)
+        head = f"{emoji} **{name}** — {label}"
+        if runtime is not None:
+            head += f" · {runtime}"
+        lines.append(f"- {head} · {agent.agent_type}")
+    return "\n".join(lines)
+
+
+async def _cmd_status(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    async with client.session_factory() as session:
+        agent_ids = await client._room_store.get_agent_ids(session, meta.room_id)
+        agents = []
+        for agent_id in agent_ids:
+            agent = await client._agent_store.get(session, agent_id)
+            if agent is not None:
+                agents.append(agent)
+        if not agents:
+            await _reply(client, room, event, "No agents in this room.")
+            return
+        statuses = await compute_agent_statuses(
+            session,
+            agents,
+            meta.room_id,
+            client._agent_session_store,
+            client._connections,
+        )
+        runtime_rows = await AgentRuntimeStateStore().get_by_room(session, meta.room_id)
+        runtime_states = {row.agent_id: row.state for row in runtime_rows}
+
+    await _reply(
+        client,
+        room,
+        event,
+        _format_status_lines(agents, statuses, runtime_states),
+    )
+
+
+async def _cmd_roles(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    async with client.session_factory() as session:
+        roles = await client._room_role_store.list_roles(session, meta.room_id)
+        if not roles:
+            await _reply(client, room, event, "No roles defined in this room.")
+            return
+        holders = await client._room_role_store.live_holders_for_room(
+            session, meta.room_id, client._connections.live_connection_ids()
+        )
+        holder_names: dict[str, str] = {}
+        for holder_id in {h for ids in holders.values() for h in ids}:
+            holder = await client._agent_store.get(session, holder_id)
+            if holder is not None:
+                holder_names[holder_id] = agent_label(holder.display_name, holder.name)
+
+    lines = ["**Roles in this room:**"]
+    for role in roles:
+        kind = "exclusive" if role.exclusive else "shared"
+        role_holders = holders.get(role.id, [])
+        if role_holders:
+            names = ", ".join(holder_names.get(h, h) for h in role_holders)
+            status = f"🟢 held by {names}"
+        else:
+            status = "⚪ free"
+        lines.append(f"- **{role.name}** _({kind})_ — {status}")
+    await _reply(client, room, event, "\n".join(lines))
+
+
+async def _package_sources(
+    client: AgentRecipient,
+    session: AsyncSession,
+    room_id: str,
+    kind: Literal["reference", "document"],
+) -> dict[str, list[str]]:
+    """Each item the room's packages bring, to the names of the packages that
+    bring it. An agent in the room is sent every one of them, so they are
+    listed whoever asks."""
+    sources: dict[str, list[str]] = {}
+    for pkg in await client._package_store.list_for_room(session, room_id):
+        if kind == "reference":
+            ids = await client._package_store.list_reference_ids_for_package(
+                session, pkg.id
+            )
+        else:
+            ids = await client._package_store.list_document_ids_for_package(
+                session, pkg.id
+            )
+        for item_id in ids:
+            sources.setdefault(item_id, []).append(pkg.name)
+    return sources
+
+
+def _via(package_names: list[str]) -> str:
+    return "via " + ", ".join(package_names)
+
+
+def _dashboard_url(frontend_base_url: str, tenant_id: str, path: str) -> str:
+    """A link to `path` on the dashboard that names the room's workspace, so
+    it opens there rather than in whichever workspace the reader's browser
+    used last, where the room or resource is not found."""
+    return f"{frontend_base_url}{path}?{urlencode({'workspace': tenant_id})}"
+
+
+async def _cmd_list_documents(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    async with client.session_factory() as session:
+        direct = await client._document_store.list_for_room(session, meta.room_id)
+        sources = await _package_sources(client, session, meta.room_id, "document")
+        direct_ids = {d.id for d in direct}
+        fetched = await client._document_store.get_many(
+            session, [i for i in sources if i not in direct_ids]
+        )
+        by_id = {d.id: d for d in fetched}
+        docs = [*direct, *(by_id[i] for i in sources if i in by_id)]
+        if not docs:
+            await _reply(client, room, event, "No internal documents in this room.")
+            return
+
+        if client._frontend_base_url is None:
+            logger.warning(
+                "FRONTEND_BASE_URL is not configured; document listing will omit links"
+            )
+
+        lines = ["**Internal documents in this room:**"]
+        for d in docs:
+            scope = " _(room-scoped)_" if d.room_id is not None else ""
+            via = f" _({_via(sources[d.id])})_" if d.id not in direct_ids else ""
+            creator = ""
+            if d.created_by_agent_id:
+                agent = await client._agent_store.get(session, d.created_by_agent_id)
+                if agent:
+                    creator = (
+                        f" — created by {agent_label(agent.display_name, agent.name)}"
+                    )
+            desc = f" — {d.description}" if d.description else ""
+            if client._frontend_base_url is None:
+                name_md = f"**{d.name}**"
+            else:
+                if d.room_id is not None:
+                    url = _dashboard_url(
+                        client._frontend_base_url,
+                        client.tenant_id,
+                        f"/rooms/{d.room_id}/documents/{d.id}",
+                    )
+                else:
+                    url = _dashboard_url(
+                        client._frontend_base_url,
+                        client.tenant_id,
+                        f"/resources/documents/{d.id}",
+                    )
+                name_md = f"[{d.name}]({url})"
+            lines.append(f"- {name_md}{scope}{via}{desc}{creator}")
+
+    await _reply(client, room, event, "\n".join(lines))
+
+
+async def _cmd_list_references(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    async with client.session_factory() as session:
+        direct = await client._reference_store.list_for_room(session, meta.room_id)
+        sources = await _package_sources(client, session, meta.room_id, "reference")
+        direct_ids = {r.id for r in direct}
+        from_packages = []
+        for ref_id in sources:
+            if ref_id in direct_ids:
+                continue
+            ref = await client._reference_store.get(session, ref_id)
+            if ref is not None:
+                from_packages.append(ref)
+    refs = [*direct, *from_packages]
+
+    if not refs:
+        await _reply(client, room, event, "No references in this room.")
+        return
+
+    if client._frontend_base_url is None:
+        logger.warning(
+            "FRONTEND_BASE_URL is not configured; reference listing will omit links"
+        )
+
+    lines = ["**References in this room:**"]
+    for ref in refs:
+        desc = f" — {ref.description}" if ref.description else ""
+        if client._frontend_base_url is None:
+            name_md = f"**{ref.name}**"
+        else:
+            url = _dashboard_url(
+                client._frontend_base_url,
+                client.tenant_id,
+                f"/resources/references/{ref.id}",
+            )
+            name_md = f"[{ref.name}]({url})"
+        kind = (
+            ref.type if ref.id in direct_ids else f"{ref.type}, {_via(sources[ref.id])}"
+        )
+        lines.append(f"- {name_md} _({kind})_{desc}")
+
+    await _reply(client, room, event, "\n".join(lines))
+
+
+async def _cmd_room_url(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    meta = await client._resolve_room_meta(room.room_id)
+    if meta is None:
+        await _reply(client, room, event, "Room not found.")
+        return
+
+    if client._frontend_base_url is None:
+        logger.warning(
+            "FRONTEND_BASE_URL is not configured; cannot respond to room-url"
+        )
+        await _reply(
+            client,
+            room,
+            event,
+            "Frontend URL is not configured on this Switch instance.",
+        )
+        return
+
+    url = _dashboard_url(
+        client._frontend_base_url, client.tenant_id, f"/rooms/{meta.room_id}"
+    )
+    await _reply(client, room, event, f"Room URL: {url}")
+
+
+async def _cmd_list_all_agents(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    _is_direct: bool,
+) -> None:
+    async with client.session_factory() as session:
+        agents = await client._agent_store.get_all(session)
+
+    if not agents:
+        await _reply(client, room, event, "No agents registered.")
+        return
+
+    lines = ["**Available agents:**"]
+    for agent in agents:
+        desc = f" — {agent.description}" if agent.description else ""
+        label = agent_label_with_identifier(agent.display_name, agent.name)
+        lines.append(f"- **{label}**{desc}")
+    await _reply(client, room, event, "\n".join(lines))
+
+
+async def _cmd_agents_greet(
+    client: AgentRecipient,
+    room: RoomRef,
+    event: CommandEvent,
+    is_direct: bool,
+) -> None:
+    async with client.session_factory() as session:
+        agent = await client._fresh_agent(session)
+    if is_direct:
+        label = agent_label(agent.display_name, agent.name)
+        await _reply(client, room, event, f"Hi! I'm {label} — how can I help?")
+    else:
+        # `@{name}` here is a live mention handle the reader tags back, so it
+        # stays the identifier whatever the agent is displayed as.
+        greeting = random.choice(AGENT_GREETINGS).format(name=agent.name)
+        await _reply(client, room, event, greeting)
+
+
+# ── Registry ──────────────────────────────────────────────────────────────────
+
+
+COMMANDS: list[Command] = [
+    Command(
+        "help",
+        "Show this list of commands.",
+        _cmd_help,
+        admin_owned=True,
+    ),
+    Command(
+        "reset",
+        "Reset a targeted agent's session (clears context, then reconnects). "
+        "Usage: `!reset @agent-name` or `!reset @role` (the role's holder). "
+        "A target is required — use `!reset-all-agents` to reset everyone.",
+        _cmd_reset,
+        decide=_decide_reset,
+        args_spec=(
+            CommandArg("target", "Agent name, alias, or role to reset", required=True),
+        ),
+        # The first @token names the agent to reset (by name or held role). A
+        # bare `!reset` (no target) addresses NO ONE, so it can never
+        # accidentally reset every agent — that is the explicit
+        # `!reset-all-agents` command instead.
+        addressed=_addressed_by_required_first_mention,
+        admin_check=_check_control_target,
+    ),
+    Command(
+        "reset-all-agents",
+        "Reset EVERY agent's session in this room (clears context, then "
+        "reconnects each). Usage: `!reset-all-agents`.",
+        _cmd_reset,
+        decide=_decide_reset,
+        addressed=_addressed_everyone,
+    ),
+    Command(
+        "compact",
+        "Compact a targeted agent's session context. "
+        "Usage: `!compact @agent-name` or `!compact @role` (the role's holder). "
+        "A target is required — use `!compact-all-agents` for everyone.",
+        _cmd_compact,
+        decide=_decide_compact,
+        args_spec=(
+            CommandArg(
+                "target", "Agent name, alias, or role to compact", required=True
+            ),
+        ),
+        # Require an explicit target — see `reset` — so a bare `!compact` never
+        # fans out to the whole room by accident.
+        addressed=_addressed_by_required_first_mention,
+        admin_check=_check_control_target,
+    ),
+    Command(
+        "compact-all-agents",
+        "Compact EVERY agent's session context in this room. "
+        "Usage: `!compact-all-agents`.",
+        _cmd_compact,
+        decide=_decide_compact,
+        addressed=_addressed_everyone,
+    ),
+    Command(
+        "interrupt",
+        "Interrupt a targeted agent's current turn. "
+        "Usage: `!interrupt @agent-name` or `!interrupt @role` (the role's holder). "
+        "A target is required — use `!interrupt-all-agents` for everyone.",
+        _cmd_interrupt,
+        decide=_decide_interrupt,
+        args_spec=(
+            CommandArg(
+                "target", "Agent name, alias, or role to interrupt", required=True
+            ),
+        ),
+        addressed=_addressed_by_required_first_mention,
+        admin_check=_check_control_target,
+    ),
+    Command(
+        "retry",
+        "Run again the turn a message started, which ended without an answer. "
+        "Sent by Switch Console's Retry: `!retry @agent-name <message id>`.",
+        _cmd_retry,
+        decide=_decide_retry,
+        args_spec=(
+            CommandArg("target", "Agent name, alias, or role to retry", required=True),
+            CommandArg("message", "The id of the message to run again", required=True),
+        ),
+        addressed=_addressed_by_required_first_mention,
+        hidden=True,
+    ),
+    Command(
+        "interrupt-all-agents",
+        "Interrupt EVERY agent's current turn in this room. "
+        "Usage: `!interrupt-all-agents`.",
+        _cmd_interrupt,
+        decide=_decide_interrupt,
+        addressed=_addressed_everyone,
+    ),
+    Command(
+        "list-agents",
+        "List agents in this room.",
+        _cmd_list_room_agents,
+        admin_owned=True,
+    ),
+    Command(
+        # Named `agents-status` rather than `status`: Slack reserves the
+        # `/status` slash command, so it can't be registered.
+        "agents-status",
+        "Show each agent's presence status and capabilities in this room.",
+        _cmd_status,
+        admin_owned=True,
+    ),
+    Command(
+        "roles",
+        "List this room's roles and who currently holds each.",
+        _cmd_roles,
+        admin_owned=True,
+    ),
+    Command(
+        "list-documents",
+        "List the room's internal documents.",
+        _cmd_list_documents,
+        admin_owned=True,
+    ),
+    Command(
+        "list-references",
+        "List the room's references.",
+        _cmd_list_references,
+        admin_owned=True,
+    ),
+    Command(
+        "list-aliases",
+        "List per-room agent aliases (`@alias` → agent).",
+        _cmd_list_aliases,
+        admin_owned=True,
+    ),
+    Command(
+        "follow-ups",
+        "Turn follow-ups on or off for this room: whether a reply in an agent's "
+        "thread, or the next message after an agent's answer, reaches it without "
+        "an @. Turning it on or off is for the room's owner or an admin. "
+        "Usage: `!follow-ups on`, `!follow-ups off`, or `!follow-ups`.",
+        _cmd_follow_ups,
+        args_spec=(CommandArg("state", "on or off", required=False),),
+        admin_owned=True,
+    ),
+    Command(
+        "auto-route",
+        "Let Switch pick the agent to answer messages that tag nobody, using a "
+        "decision service. Usage: `!auto-route on`, `!auto-route off`, "
+        "`!auto-route`, or `!auto-route fallback @agent|off` for the agent that "
+        "gets them while the decision service is failing. Changing it is for "
+        "the room's owner or an admin.",
+        _cmd_auto_route,
+        args_spec=(
+            CommandArg("state", "on, off, or fallback @agent|off", required=False),
+        ),
+        admin_owned=True,
+        flag=DECISION_ROUTING,
+    ),
+    Command(
+        "assign-agent",
+        "Send every message in this room to one agent, unless it mentions "
+        "someone else. Room owner or admin only. Usage: "
+        "`!assign-agent @agent-name`, or `!assign-agent` to see who is assigned.",
+        _cmd_assign_agent,
+        args_spec=(CommandArg("agent", "The agent to assign", required=False),),
+        admin_owned=True,
+    ),
+    Command(
+        "unassign-agent",
+        "Stop sending every message in this room to the assigned agent. "
+        "Room owner or admin only. Usage: `!unassign-agent`.",
+        _cmd_unassign_agent,
+        admin_owned=True,
+    ),
+    Command(
+        "add-room-admin",
+        "Make someone in this room a room admin, who can change it as its owner "
+        "does: the room's owner or a workspace admin. "
+        "Usage: `!add-room-admin @person`.",
+        _cmd_add_room_admin,
+        args_spec=(
+            CommandArg("person", "The person in this room to make one", required=True),
+        ),
+        admin_owned=True,
+    ),
+    Command(
+        "remove-room-admin",
+        "Take someone off this room's room admins: the room's owner or a "
+        "workspace admin, or a room admin stepping down. "
+        "Usage: `!remove-room-admin @person`.",
+        _cmd_remove_room_admin,
+        args_spec=(CommandArg("person", "The room admin to take off", required=True),),
+        admin_owned=True,
+    ),
+    Command(
+        "list-room-admins",
+        "Show who owns this room and who its room admins are. "
+        "Usage: `!list-room-admins`.",
+        _cmd_list_room_admins,
+        admin_owned=True,
+    ),
+    Command(
+        "set-alias",
+        "Give an agent a room alias: the room's owner or an admin, or the "
+        "agent's own owner. Usage: `!set-alias @agent-name @alias`.",
+        _cmd_set_alias,
+        args_spec=(
+            CommandArg("agent", "The agent to give an alias to", required=True),
+            CommandArg("alias", "The alias to use for it in this room", required=True),
+        ),
+        admin_owned=True,
+    ),
+    Command(
+        "remove-alias",
+        "Remove a room alias: the room's owner or an admin, or the agent's own "
+        "owner. Usage: `!remove-alias @alias` (or `@agent-name`).",
+        _cmd_remove_alias,
+        args_spec=(
+            CommandArg(
+                "alias", "The alias to clear (or the agent's name)", required=True
+            ),
+        ),
+        admin_owned=True,
+    ),
+    Command(
+        "invite-agent",
+        "Add an existing agent to this room. Usage: `!invite-agent @agent-name`.",
+        _cmd_invite,
+        args_spec=(
+            CommandArg(
+                "agent", "The registered agent to add to this room", required=True
+            ),
+        ),
+        admin_owned=True,
+    ),
+    Command(
+        "remove-agent",
+        "Remove an agent from this room: the room's owner or an admin, or the "
+        "agent's own owner. Usage: `!remove-agent @agent-name`.",
+        _cmd_remove_agent,
+        args_spec=(
+            CommandArg("agent", "The agent to remove from this room", required=True),
+        ),
+        admin_owned=True,
+    ),
+    Command(
+        "remove-user",
+        "Remove a person from this room and its channel: the room's owner or "
+        "an admin. Usage: `!remove-user @username`.",
+        _cmd_remove_user,
+        args_spec=(
+            CommandArg(
+                "person", "The person to remove, by their name here", required=True
+            ),
+        ),
+        admin_owned=True,
+    ),
+    Command(
+        "link-account",
+        "Confirm a link between this chat account and your Switch user, with "
+        "the code Switch showed you. Usage: `!link-account CODE`.",
+        _cmd_link_account,
+        args_spec=(
+            # Free text so a bridge passes it through as typed: a declared
+            # name-style argument comes back with an `@` in front.
+            CommandArg(
+                "code",
+                "The code Switch showed you",
+                required=True,
+                free_text=True,
+            ),
+        ),
+        admin_owned=True,
+    ),
+    Command(
+        "unlink-account",
+        "Show which Switch users this chat account is linked to, or remove "
+        "one. Usage: `!unlink-account`, or `!unlink-account NAME`.",
+        _cmd_unlink_account,
+        args_spec=(
+            CommandArg(
+                "user",
+                "The Switch user to unlink (leave empty to list them)",
+                required=False,
+                free_text=True,
+            ),
+        ),
+        admin_owned=True,
+    ),
+    Command(
+        "rename-agent",
+        "Rename an agent, and its display name with it. Owner or admin only. "
+        "Usage: `!rename-agent @agent new-name [Display Name]`.",
+        _cmd_rename_agent,
+        args_spec=(
+            CommandArg("agent", "The agent to rename", required=True),
+            CommandArg(
+                "new_name", "Its new name (lowercase, no spaces)", required=True
+            ),
+            CommandArg(
+                "display_name",
+                "Its new display name (leave empty to keep it)",
+                required=False,
+                free_text=True,
+            ),
+        ),
+        admin_owned=True,
+    ),
+    Command(
+        "delete-agent",
+        "Delete an agent everywhere, after a confirmation. Owner or admin only. "
+        "Usage: `!delete-agent @agent`, then `!delete-agent @agent confirm`.",
+        _cmd_delete_agent,
+        args_spec=(
+            CommandArg("agent", "The agent to delete", required=True),
+            CommandArg("confirm", "Type confirm to go ahead", required=False),
+        ),
+        admin_owned=True,
+    ),
+    Command(
+        "room-url",
+        "Show the frontend URL for this room.",
+        _cmd_room_url,
+        admin_owned=True,
+    ),
+    Command(
+        "list-switch-agents",
+        "List all agents registered on the Switch.",
+        _cmd_list_all_agents,
+        admin_owned=True,
+    ),
+    Command(
+        "agents-greet",
+        "Have agents in the room introduce themselves.",
+        _cmd_agents_greet,
+    ),
+]
+
+COMMANDS_BY_NAME: dict[str, Command] = {cmd.name: cmd for cmd in COMMANDS}
+
+
+def commands_for(flags: Mapping[str, bool]) -> list[Command]:
+    """The commands a server with these feature flags has, in `COMMANDS`
+    order: every one that needs no flag, and each one whose flag is on."""
+    return [cmd for cmd in COMMANDS if cmd.flag is None or flags.get(cmd.flag, False)]
+
+
+def command_for(name: str, flags: Mapping[str, bool]) -> Command | None:
+    """The command `name` on a server with these feature flags, or None when
+    there is no such command or its flag is off there."""
+    cmd = COMMANDS_BY_NAME.get(name)
+    if cmd is None or (cmd.flag is not None and not flags.get(cmd.flag, False)):
+        return None
+    return cmd
+
+
+async def dispatch_command(
+    client: AgentRecipient, room: RoomRef, event: CommandEvent, is_direct: bool
+) -> bool:
+    """Runs a command.
+
+    Returns True if the command was fully handled and should NOT be forwarded
+    to the agent's event queue; False if it should also be enqueued.
+    """
+    cmd = COMMANDS_BY_NAME.get(event.command)
+    if cmd is None:
+        # The admin client is the room's command front-door and posts the
+        # "unknown command" notice; agents stay silent.
+        return True
+
+    # Admin-owned commands are handled by the admin client; agents never run
+    # them (on_command already filters, but guard here too).
+    if cmd.admin_owned:
+        return True
+
+    if cmd.handler is not None:
+        await cmd.handler(client, room, event, is_direct)
+
+    return not cmd.forward_to_agent
+
+
+async def dispatch_admin_command(
+    host: CommandConsumer, room: RoomRef, event: CommandEvent
+) -> None:
+    """Run an admin-owned command on the admin client.
+
+    The admin client is the room's single responder for room/info/alias
+    commands, so it runs them unconditionally (no role/availability gating) and
+    renders the result as an admin/system message. Commands that exist but are
+    agent-owned are left to the agents; a name that matches no command gets an
+    "unknown command" notice (the admin is the room's command front-door).
+    A command whose feature flag is off here is unknown too."""
+    cmd = command_for(event.command, host.feature_flags)
+    if cmd is None:
+        await _reply(host, room, event, f"Unknown command: `{event.command}`")
+        return
+    # Admin-side usage feedback (e.g. control commands with a bad/missing
+    # target) runs even for agent-owned commands — the admin is the room's
+    # front-door and gives the misuse notice the agents can't.
+    if cmd.admin_check is not None:
+        meta = await host._resolve_room_meta(room.room_id)
+        if meta is not None:
+            await cmd.admin_check(host, room, event, meta)
+    if not cmd.admin_owned or cmd.handler is None:
+        return
+    is_direct = await host._is_direct_room(room.room_id)
+    # Admin-owned handlers use only the store/reply surface both clients share
+    # (never `.agent`), so the admin host satisfies the handler's contract.
+    await cmd.handler(cast("AgentRecipient", host), room, event, is_direct)

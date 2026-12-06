@@ -1,0 +1,4589 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import logging
+import re
+import time
+import uuid
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterator,
+    Mapping,
+)
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import TYPE_CHECKING, TypeVar
+
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from switch_core.account_links import is_prompt_token
+from switch_core.agent_display_name import ZERO_WIDTH_SPACE, defuse_label_markup
+from switch_core.aliases import AliasError, validate_alias_format
+from switch_core.attachments import parse_attachment_group
+from switch_core.bridges.agent.commands import AGENT_GREETING_KEY, stop_control_frame
+from switch_core.bridges.collaboration.adapter import (
+    AgentIdentity,
+    AgentPresentation,
+    CardRejectedError,
+    MessagePartlySent,
+    PlatformAdapter,
+    PrivateNoticeRefused,
+    SupportsSharedConnection,
+    agent_identity,
+)
+from switch_core.bridges.collaboration.link_prompts import answer_prompt
+from switch_core.bridges.collaboration.models import (
+    ChannelInUse,
+    ChannelType,
+    InboundAgentJoin,
+    InboundAppJoin,
+    InboundChannelRemoved,
+    InboundCommand,
+    InboundInteraction,
+    InboundMessage,
+    InboundMessageDeleted,
+    InboundMessageEdited,
+    InboundUserJoin,
+    InboundUserLeave,
+    OutboundAttachment,
+)
+from switch_core.bridges.collaboration.session.refusal import InboundActor, Refused
+from switch_core.bridges.collaboration.session.renderers import INTERRUPT_ACTION
+from switch_core.chat_account_links import (
+    ACCOUNT_COMMANDS,
+    CODE_REFUSED,
+    LINK_USAGE,
+    NOT_LINKED,
+    confirm_with_code,
+    unlink_account,
+)
+from switch_core.clients.actor import Actor, ClientConfig
+from switch_core.clients.admin_messages import (
+    ADMIN_MARKER,
+    PLATFORM_MARKER,
+    SENDER_IS_APP_MARKER,
+    AdminMessageType,
+    platform_on_behalf_of,
+)
+from switch_core.clients.mentions import mention_regex, strip_emphasis
+from switch_core.db.models import Agent, BridgeMessageMap, Client, ExternalUser
+from switch_core.db.session_scope import tenant_session
+from switch_core.db.stores.agent_store import AgentStore
+from switch_core.db.stores.bridge_message_map_store import BridgeMessageMapStore
+from switch_core.db.stores.client_store import ClientStore
+from switch_core.db.stores.external_user_store import ExternalUserStore
+from switch_core.db.stores.message_store import MessageStore
+from switch_core.db.stores.room_store import (
+    LINKED_CHANNEL_NAME_KEY,
+    RoomStore,
+)
+from switch_core.db.stores.user_store import UserStore
+from switch_core.db.tenant_lookup import tenant_of_room
+from switch_core.logging_context import log_context
+from switch_core.observability.catalogue import (
+    BRIDGE_CALL_DURATION,
+    BRIDGE_ERRORS,
+    BRIDGE_EVENTS_IN,
+    BRIDGE_EVENTS_OUT,
+)
+from switch_core.observability.metrics import metrics
+from switch_core.process_lease import LEASE_TTL, RENEW_EVERY_SECONDS
+from switch_core.provisioning import Provisioning
+from switch_core.retention.platform_deletes import PlatformDeletions
+from switch_core.room_read_only import RoomReadOnly
+from switch_core.room_service import RoomCreateConfig
+from switch_core.room_wide_mention import is_room_wide_mention
+from switch_core.session_activity.bridge_answers import ApprovalAnswers
+from switch_core.session_activity.listener import AgentSessionActivityListener
+from switch_core.session_activity.publisher import (
+    AgentSessionActivityPublisher,
+)
+from switch_core.session_activity.service import (
+    AgentSessionActivityService,
+    PlatformPerson,
+)
+from switch_core.sessions.attachments import normalise_mime_type
+from switch_core.sessions.errors import SessionError
+from switch_core.tenant_context import no_tenant, tenant_scope
+from switch_core.transport import (
+    InboundMedia as TransportMedia,
+)
+from switch_core.transport import (
+    InboundMessage as TransportMessage,
+)
+from switch_core.transport import (
+    RoomRef,
+    TransportError,
+    writes_derived_from,
+)
+from switch_core.trust.attachments import AttachmentsVerdict, check_attachments
+from switch_core.trust.client import (
+    NullTrustClient,
+    TrustCheckResult,
+    TrustClient,
+    check_message,
+    trust_annotation,
+    trust_is_active,
+    trust_redaction_notice,
+)
+from switch_core.ui_spec import (
+    UI_ACTION_PREFIX,
+    UI_CONTENT_KEY,
+    UI_PRESS_KEY,
+    ButtonProps,
+    UISpec,
+    UISpecError,
+    answerer_name,
+    parse_ui_spec,
+    pressed_button,
+)
+
+if TYPE_CHECKING:
+    from switch_core.bridges.agent.protocol.agent_connections import (
+        AgentConnectionRegistry,
+    )
+    from switch_core.clients.client_lifecycle_service import ClientLifecycleService
+    from switch_core.clients.workspace_consumer import WorkspaceConsumer
+    from switch_core.events import CommandEvent
+    from switch_core.room_service import RoomService
+
+
+logger = logging.getLogger(__name__)
+
+# (bridge type, agent name, failure) of identity provisioning failures already
+# logged as a warning by this process; see `_sync_agent_identities`.
+_IDENTITY_FAILURES_SEEN: set[tuple[str, str, str]] = set()
+_IDENTITY_FAILURES_SEEN_MAX = 2000
+
+_InboundEventT = TypeVar(
+    "_InboundEventT",
+    InboundInteraction,
+    InboundMessage,
+    InboundCommand,
+    InboundAgentJoin,
+    InboundUserJoin,
+    InboundUserLeave,
+    InboundAppJoin,
+    InboundMessageDeleted,
+    InboundMessageEdited,
+    InboundChannelRemoved,
+)
+
+# How long to wait for a freshly-invited external-user human actor to actually join a
+# room before giving up on relaying its message.
+HUMAN_JOIN_TIMEOUT = 30.0
+
+# How long to hold an incomplete outbound attachment group before relaying the
+# parts that arrived, flagged as incomplete (see _schedule_outbound_group_flush).
+OUTBOUND_GROUP_TIMEOUT_SECONDS = 5.0
+
+# How old a claim on a room message going out (`_claim_outbound`) must be,
+# still with no post, before it is taken to be from a holder that died
+# between claiming and posting, and claimed again. Under the soonest the next
+# holder can read the message after such a death: the process lease lapsing
+# (`LEASE_TTL` after its last renewal, which came at most `RENEW_EVERY_SECONDS`
+# before the claim). Only one process holds the bridge at a time, so no live
+# post in flight is ever read by another holder this soon.
+_UNPOSTED_CLAIM_LAPSES_AFTER = timedelta(
+    seconds=LEASE_TTL.total_seconds() - 2 * RENEW_EVERY_SECONDS
+)
+
+# How long to wait for the person behind a human actor's client row that
+# another process has just written, before giving up on telling whose it is.
+# That process writes the `ExternalUser` right after the client.
+_HUMAN_ACTOR_MINTING_SECONDS = 2.0
+
+
+def _is_thread_reply(content: Mapping[str, object]) -> bool:
+    relates = content.get("m.relates_to")
+    return isinstance(relates, dict) and relates.get("rel_type") == "m.thread"
+
+
+@dataclass
+class _PendingOutboundGroup:
+    """Files of a multi-attachment message seen so far, keyed by group index."""
+
+    total: int
+    # The room the group is in (its transport id) and the lowest `messages.seq`
+    # among its files so far: the bridge's progress in the room is held back
+    # to before it until the group is posted (`held_from`), so whoever holds
+    # the bridge next posts it if this process stops first.
+    room_id: str
+    from_seq: int
+    parts: dict[int, OutboundAttachment] = field(default_factory=dict)
+    # The room event of each file, by group index.
+    event_ids: dict[int, str] = field(default_factory=dict)
+    caption: str | None = None
+
+
+_LOBBY_HELLO = (
+    "👋 Hello! Switch has seen your account. Go back to Switch Console to "
+    "finish linking it. Agents don't answer here: add one to a group and "
+    "reply to its messages there."
+)
+
+_LOBBY_DEPRECATION_NOTICE = (
+    "👋 This isn't where you talk to agents — direct messages to the Switch "
+    "app aren't routed to anyone. Head to a channel and @-mention an agent "
+    "there to start collaborating."
+)
+
+
+# How long a channel the app was just added to waits before saying it has no
+# agents: long enough for an invite sent with the add to arrive.
+NO_AGENTS_NOTICE_GRACE_SECONDS = 10.0
+
+# How many membership events (joins and leaves, `_MEMBERSHIP_EVENTS`) one
+# bridge handles at once. Each holds database sessions while it is handled,
+# and a platform sends hundreds together: a user group added to a channel is
+# one join per person. Messages, commands and button presses are never held
+# behind them.
+MEMBERSHIP_EVENTS_AT_ONCE = 8
+_MEMBERSHIP_EVENTS = frozenset(
+    {"agent_joined", "user_joined", "user_left", "app_joined"}
+)
+
+# Set while a membership event is handled, so one handled from inside another
+# does not wait for a slot its caller already holds.
+_HANDLING_MEMBERSHIP: ContextVar[bool] = ContextVar(
+    "handling_membership", default=False
+)
+
+
+def _no_agents_notice(
+    slash_hint: str | None, *, replies_and_commands_only: bool
+) -> str:
+    """The agentless-room notice, carrying only the invite forms this bridge has.
+
+    The `!` form works everywhere the bot sees ordinary messages. The slash
+    form does not — whether it exists at all, and how an argument is spelled,
+    are both per-platform — so the adapter supplies that line, or none on a
+    platform with no slash commands.
+
+    `replies_and_commands_only` is a chat that hands the bot nothing else (a
+    Telegram group with Group Privacy on): there a typed `!invite-agent` and
+    an @-mention of an agent never arrive, so only the slash command is
+    offered, and the way to talk to an agent is to reply to it.
+    """
+    if replies_and_commands_only and slash_hint:
+        return (
+            "👋 I've linked this channel to a new Switch room, but there are no "
+            "agents in it yet — so no one is here to respond to messages.\n\n"
+            "**To add an agent**, send the command from the menu (swap in the "
+            f"agent you want):\n• {slash_hint}.\n\n"
+            "This chat shows me only replies and commands, so once an agent is "
+            "in the room, reply to its messages to talk to it."
+        )
+    typed = "• `!invite-agent @agent-name` — type it here in the channel"
+    invites = f"{typed}, or\n• {slash_hint}." if slash_hint else f"{typed}."
+    return (
+        "👋 I've linked this channel to a new Switch room, but there are no agents "
+        "in it yet — so no one is here to respond to messages.\n\n"
+        "**To add an agent**, invite one by name (swap in the agent you want):\n"
+        f"{invites}\n\n"
+        "Once an agent is in the room, @-mention it here and it'll pick up the "
+        "conversation."
+    )
+
+
+# Held while a card press is relayed: a mark goes in once its message reaches
+# the send, after which a failure may still have delivered it.
+_PRESS_SENDING: ContextVar[list[bool] | None] = ContextVar(
+    "press_sending", default=None
+)
+
+
+def _mark_sending() -> None:
+    sending = _PRESS_SENDING.get()
+    if sending is not None:
+        sending.append(True)
+
+
+def _inert(text: str) -> str:
+    """Text a card's author wrote, unable to address anyone once it is a
+    person's message: no `@name`, and no `<@U…>` or `<!channel>` for
+    `translate_inbound` to turn into one."""
+    return defuse_label_markup(text).replace("<", "<" + ZERO_WIDTH_SPACE)
+
+
+def _inbound_extra_content(
+    msg: InboundMessage, check: TrustCheckResult | None
+) -> dict[str, object] | None:
+    extra = dict(msg.extra_content)
+    if check is not None and (
+        check.redacted_content is not None or trust_annotation(check) is not None
+    ):
+        # A press repeats its text here; once Switch Trust changed or flagged
+        # that text, the raw copy must not ride along.
+        extra.pop(UI_PRESS_KEY, None)
+    if msg.sender_is_app:
+        extra[SENDER_IS_APP_MARKER] = True
+    return extra or None
+
+
+def _post_source(bridge_id: str, channel_id: str, message_ref: str) -> str:
+    """What a platform post's room rows are numbered from: the post's own
+    reference on its channel of this bridge, the same each time the platform
+    delivers it.
+
+    A platform may deliver one post twice. Slack sends a Socket Mode event
+    again when its acknowledgement did not arrive, as when the process holding
+    the bridge stopped between storing the post and acknowledging it, and a
+    webhook platform retries a delivery it saw fail. The second delivery finds
+    the rows written and writes nothing new."""
+    return f"{bridge_id}\x1f{channel_id}\x1f{message_ref}"
+
+
+def _read_only_notice(refused: RoomReadOnly) -> str:
+    """What a person is told when their room took no post from them."""
+    if refused.state == "frozen":
+        return (
+            "🧊 Your message was not delivered: a workspace admin has frozen "
+            "this room in Switch, so nothing new can be posted in it until "
+            "they unfreeze it. Agents can't see your message."
+        )
+    return (
+        "Your message was not delivered: this room is archived in Switch, so "
+        "nothing new can be posted in it. Its owner or a workspace admin can "
+        "unarchive it. Agents can't see your message."
+    )
+
+
+class CollaborationCore:
+    # Tests assemble a CollaborationCore with `__new__`; these read as "not wired",
+    # and the bridge as held here, as it is in a deployment of one process.
+    _activity_publisher: AgentSessionActivityPublisher | None = None
+    _approval_answers: ApprovalAnswers | None = None
+    _active: bool = True
+
+    def __init__(
+        self,
+        *,
+        bridge_id: str,
+        bridge_tenant_id: str,
+        bridge_type: str,
+        bridge_display_name: str,
+        adapter: PlatformAdapter,
+        room_store: RoomStore,
+        external_user_store: ExternalUserStore,
+        bridge_message_map_store: BridgeMessageMapStore,
+        agent_store: AgentStore,
+        client_store: ClientStore,
+        room_service: RoomService,
+        client_lifecycle: ClientLifecycleService,
+        provisioning: Provisioning,
+        session_factory: async_sessionmaker[AsyncSession],
+        id_server_name: str,
+        workspace_consumer_transport_user_id: str,
+        max_attachment_bytes: int,
+        session_activity_listener: AgentSessionActivityListener,
+        session_activity_service: AgentSessionActivityService,
+        connections: AgentConnectionRegistry,
+        active: bool,
+        trust_client: TrustClient = NullTrustClient(),
+    ) -> None:
+        self._bridge_id = bridge_id
+        # Whether this process holds the bridge (`ownership.py`): it listens to
+        # the platform, relays the rooms out to it and draws session activity
+        # there. Every other process runs the bridge too, quietly, to serve
+        # the requests and webhooks that reach it.
+        self._active = active
+        # The tenant of this bridge's own row. Read once here because it is
+        # immutable, but never *bound* for the life of anything: each unit of
+        # work binds it at the point it acts, and room-scoped work binds the
+        # room's tenant instead. The schema makes those the same value —
+        # `rooms` has a composite foreign key to `collaboration_bridges` on
+        # `tenant_id` — but the code does not lean on that, so a room whose
+        # tenant somehow differs is still handled under its own.
+        self._bridge_tenant_id = bridge_tenant_id
+        self._bridge_type = bridge_type
+        self._bridge_display_name = bridge_display_name
+        self._adapter = adapter
+        self._room_store = room_store
+        self._external_user_store = external_user_store
+        self._user_store = UserStore()
+        self._bridge_message_map_store = bridge_message_map_store
+        self._message_store = MessageStore()
+        self._agent_store = agent_store
+        self._client_store = client_store
+        self._room_service = room_service
+        self._client_lifecycle = client_lifecycle
+        self._provisioning = provisioning
+        self._session_factory = session_factory
+        self._id_server_name = id_server_name
+        self._workspace_consumer_transport_user_id = (
+            workspace_consumer_transport_user_id
+        )
+        self._max_attachment_bytes = max_attachment_bytes
+        self._trust_client = trust_client
+        self._platform_deletions = PlatformDeletions()
+
+        self._channel_to_room: dict[str, tuple[str, str]] = {}
+        self._room_to_channel: dict[tuple[str, str], str] = {}
+        # Switch room id -> its tenant. Filled by `add_room_mapping`, which is
+        # the one way a room enters the channel maps at all, so a room that
+        # has a channel mapping always has a tenant here — including rooms
+        # created long after this bridge started. See `_room_tenant`.
+        self._room_tenants: dict[str, str] = {}
+        self._human_actors: dict[str, str] = {}
+        # External user ids whose stored name is known not to be a platform id,
+        # so the placeholder repair does not re-ask the database once per
+        # message. One-way, so a cached answer cannot go stale — see
+        # _repair_placeholder_username.
+        self._names_known_good: set[str] = set()
+        # Senders known to be people on this bridge, and senders known not to
+        # be: a person first seen by another process is found in the database
+        # once (`_is_human_sender`), and an agent is asked about once.
+        self._human_user_ids: set[str] = set()
+        self._not_human_user_ids: set[str] = set()
+        self._channel_locks: dict[str, asyncio.Lock] = {}
+        self._human_actor_locks: dict[str, asyncio.Lock] = {}
+        # Channels Switch is itself provisioning right now (outbound room
+        # creation / bridge change). The bot auto-joins a channel the instant
+        # it is created, which fires an inbound join before the room↔channel
+        # mapping is committed — auto-room-creation for such a channel would
+        # spawn a duplicate room. Handlers skip adoption while a channel is in
+        # this set. See begin_provisioning / end_provisioning.
+        self._provisioning_channels: set[str] = set()
+        # Outbound multi-attachment messages still assembling, with their
+        # safety-net timers. Cleared on completion or timeout so a group that
+        # never completes cannot leak.
+        self._outbound_groups: dict[str, _PendingOutboundGroup] = {}
+        self._outbound_group_timers: dict[str, asyncio.TimerHandle] = {}
+        # Incomplete groups whose timeout is posting what arrived. Out of
+        # `_outbound_groups`, so a late file of one starts a group of its own,
+        # and still holding the room's progress back until posted.
+        self._flushing_outbound_groups: list[_PendingOutboundGroup] = []
+        # Room-event -> external-post anchors written synchronously right after
+        # room_send, before the durable _record_message_map commit, so a fast
+        # command reply relayed during that DB await still resolves the command's
+        # thread root instead of dropping to the channel root. Popped on commit.
+        # Same race class as _provisioning_channels. See _prerecord_message_map.
+        self._pending_message_maps: dict[str, str] = {}
+        # Identity provisioning runs in the background — see _create_agent_identities.
+        self._identity_task: asyncio.Task[None] | None = None
+        # Agents given an identity by this copy of the bridge, so one deleted
+        # by another process is let go of here too.
+        self._provisioned_agents: dict[str, AgentIdentity] = {}
+        # The tenant's agents as this copy last read them, by agent id, and
+        # which agent each client is, kept up to date by reading only the
+        # agents a change names (`_update_agent_identities`). None until a
+        # run has read them all.
+        self._agent_view: dict[str, AgentIdentity] | None = None
+        self._agent_of_client: dict[str, str] = {}
+        # Whether every agent has to be read again, and the clients whose
+        # agents do, for the provisioning run going or the next one.
+        self._identities_stale = False
+        self._identities_owed: set[str] = set()
+        self._channel_type_refresh_task: asyncio.Task[None] | None = None
+        # Lining rooms up with their channels' member lists: one pass over
+        # every room at start, and one per channel the app is added to.
+        self._member_sync_tasks: set[asyncio.Task[None]] = set()
+        # The channels waiting for that run, whether every live room's is
+        # (`_sync_members_soon(None)`), and whether the run is going.
+        self._member_sync_pending: dict[str, None] = {}
+        self._member_sync_everything = False
+        self._member_sync_running = False
+        self._membership_slots = asyncio.Semaphore(MEMBERSHIP_EVENTS_AT_ONCE)
+        # Removals Switch asked the platform for, by (channel, person): who
+        # asked, and when. The platform's own leave event for one names that
+        # person as the remover, as Switch's call would have.
+        self._expected_removals: dict[tuple[str, str], tuple[str | None, float]] = {}
+        # Turns and request cards from the tables the host reports to, pushed
+        # as they change. Only where the platform draws session activity.
+        self._connections = connections
+        self._session_activity_service = session_activity_service
+        self._activity_publisher = (
+            AgentSessionActivityPublisher(
+                adapter=adapter,
+                bridge_id=bridge_id,
+                bridge_type=bridge_type,
+                tenant_id=bridge_tenant_id,
+                listener=session_activity_listener,
+                session_factory=session_factory,
+                agent_online=connections.is_live,
+            )
+            if adapter.draws_session_activity
+            else None
+        )
+        self._approval_answers = (
+            ApprovalAnswers(
+                bridge_id=bridge_id,
+                service=session_activity_service,
+                session_factory=session_factory,
+                identify=self._identify_actor,
+                is_first_reply=adapter.is_first_reply,
+            )
+            if adapter.draws_session_activity
+            else None
+        )
+
+    @property
+    def adapter(self) -> PlatformAdapter:
+        return self._adapter
+
+    def relays_room(self, room_id: str) -> bool:
+        """Whether a message in this Switch room reaches the platform now.
+
+        A bridge is registered before `start` has loaded its channel map, and a
+        room it has no channel for is dropped by `handle_outbound_message`, so
+        being registered is not the same as relaying."""
+        return self._find_channel(room_id=room_id) is not None
+
+    @property
+    def tenant_id(self) -> str:
+        return self._bridge_tenant_id
+
+    @property
+    def bridge_type(self) -> str:
+        """The collaboration platform this bridge talks to."""
+        return self._bridge_type
+
+    @contextmanager
+    def _counted_outbound(self, kind: str) -> Iterator[None]:
+        """Count one relay out to the platform, time it, and count its failure.
+
+        Placed around the relay call rather than at the top of the handler: a
+        handler returns early for a human actor's own echo and for a room with no
+        channel mapping, and neither of those is a message anybody sent
+        outwards.
+
+        The duration is the platform's round trip, and it is the only place in
+        this process where an external API's latency is visible at all. A room
+        that feels unresponsive is usually Slack taking two seconds rather than
+        anything here being wrong, and without this the two are the same
+        picture — a healthy server, relays being counted, and people waiting.
+
+        Only a relay that succeeded is timed. A call that raised took however
+        long its own failure took, which is a different distribution living
+        under the same name; `switch.bridge.errors` is where that shows.
+        """
+        metrics().increment(
+            BRIDGE_EVENTS_OUT,
+            {"bridge": "collaboration", "platform": self._bridge_type, "kind": kind},
+        )
+        started = time.perf_counter()
+        try:
+            yield
+        except Exception:
+            metrics().increment(
+                BRIDGE_ERRORS,
+                {
+                    "bridge": "collaboration",
+                    "platform": self._bridge_type,
+                    "direction": "outbound",
+                },
+            )
+            raise
+        metrics().observe(
+            BRIDGE_CALL_DURATION,
+            {"bridge": "collaboration", "platform": self._bridge_type, "kind": kind},
+            (time.perf_counter() - started) * 1000.0,
+        )
+
+    @contextlib.asynccontextmanager
+    async def _inbound_slot(self, kind: str) -> AsyncIterator[None]:
+        """One of the bridge's `MEMBERSHIP_EVENTS_AT_ONCE` slots for a
+        membership event; none for any other kind, or for a membership event
+        handled from inside another's."""
+        if kind not in _MEMBERSHIP_EVENTS or _HANDLING_MEMBERSHIP.get():
+            yield
+            return
+        async with self._membership_slots:
+            token = _HANDLING_MEMBERSHIP.set(True)
+            try:
+                yield
+            finally:
+                _HANDLING_MEMBERSHIP.reset(token)
+
+    def _traced(
+        self, kind: str, handler: Callable[[_InboundEventT], Awaitable[object]]
+    ) -> Callable[[_InboundEventT], Awaitable[None]]:
+        """Give each inbound platform event its own id in the logs, count it,
+        and bind the tenant the event belongs to.
+
+        An event fans out across room lookup, identity provisioning and the
+        transport, so without this the lines from two events arriving at once
+        cannot be told apart. Applied where the adapter is wired up rather than
+        inside each handler, so every inbound path gets it — and the same
+        choke point is where the tenant is bound, so a handler needs no
+        session-opening call site of its own to remember it.
+
+        This is what makes the platform irrelevant. An adapter is free to
+        deliver from anywhere: Mattermost's websocket runs on an OS thread and
+        hands the coroutine over with `asyncio.run_coroutine_threadsafe`,
+        which starts it in an *empty* context, while Slack's dispatches from a
+        task that inherited whatever created it. Binding here rather than
+        relying on what the handler inherits means both arrive at the same
+        tenant, so which platform a message came in on stops being able to
+        decide where its room lands.
+
+        A channel with no room yet — auto-room-creation, still to come in the
+        handler — binds the **bridge's** tenant. There is no room to ask, but
+        there is nothing ambient about the answer either: a room this bridge
+        creates belongs to the tenant that owns the bridge, and the schema
+        agrees (`rooms` keys to `collaboration_bridges` on `tenant_id`).
+        """
+
+        async def traced(event: _InboundEventT) -> None:
+            event_id = uuid.uuid4().hex[:16]
+            with log_context(
+                request_id=f"{self._bridge_type}-{event_id}",
+                bridge="collaboration",
+                platform=self._bridge_type,
+            ):
+                metrics().increment(
+                    BRIDGE_EVENTS_IN,
+                    {
+                        "bridge": "collaboration",
+                        "platform": self._bridge_type,
+                        "event": kind,
+                    },
+                )
+                async with self._inbound_slot(kind):
+                    room_ids = self._channel_to_room.get(event.channel_id)
+                    tenant_id = (
+                        self._bridge_tenant_id
+                        if room_ids is None
+                        else await self._room_tenant(room_ids[0])
+                    )
+                    # `room_ids` is (Switch room id, transport room id); the log
+                    # field is the first. None until the mapping exists, which is
+                    # the honest reading for a channel whose room the handler is
+                    # about to create.
+                    room_id = room_ids[0] if room_ids else None
+                    with tenant_scope(tenant_id), log_context(room_id=room_id):
+                        try:
+                            await handler(event)
+                        except Exception:
+                            # Counted here and re-raised unchanged: whoever handles
+                            # it above still does. An inbound handler that fails is
+                            # a message a person sent and nobody received, which is
+                            # invisible from the platform's side.
+                            metrics().increment(
+                                BRIDGE_ERRORS,
+                                {
+                                    "bridge": "collaboration",
+                                    "platform": self._bridge_type,
+                                    "direction": "inbound",
+                                },
+                            )
+                            raise
+
+        return traced
+
+    async def start(self) -> None:
+        await self._load_channel_map()
+        await self._load_existing_human_actors()
+        self._adapter.set_channel_migration_handler(self._handle_channel_migrated)
+        self._adapter.set_channel_type_handler(self._record_channel_type)
+        self._adapter.set_channel_rename_handler(self._handle_channel_named)
+        self._adapter.set_agent_presentation_resolver(self._agent_presentation)
+        self._adapter.set_takeback_handlers(
+            on_message_deleted=self._traced(
+                "message_deleted", self._handle_message_deleted
+            ),
+            on_message_edited=self._traced(
+                "message_edited", self._handle_message_edited
+            ),
+            on_channel_removed=self._traced(
+                "channel_removed", self._handle_channel_removed
+            ),
+        )
+        # A bridge on a shared connection that started before the connection
+        # was up is attached later (when it comes up, or on its first event).
+        # Provisioning that ran at start unattached would have failed, so it is
+        # re-run on attach.
+        if isinstance(self._adapter, SupportsSharedConnection):
+            self._adapter.set_on_attached(self._provision_identities_on_attach)
+        # Always, not only where approval cards are drawn: a link prompt's
+        # buttons (CHOO-4121) come back this way on every platform with any.
+        self._adapter.set_interaction_handler(
+            self._traced("interaction", self._handle_inbound_interaction)
+        )
+        if self._activity_publisher is not None:
+            self._adapter.set_activity_resolver(
+                self._activity_publisher.activity_shown_at
+            )
+        self._adapter.set_user_left_handler(
+            self._traced("user_left", self._handle_user_left_channel)
+        )
+        self._adapter.set_member_sync_hooks(
+            bridged_channels=lambda: self._channel_to_room.keys(),
+            request_sync=self._resync_members_requested,
+        )
+        await self._adapter.start(
+            on_message=self._traced("message", self._handle_inbound_message),
+            on_command=self._traced("command", self._handle_inbound_command),
+            on_agent_joined=self._traced(
+                "agent_joined", self._handle_agent_joined_channel
+            ),
+            on_user_joined=self._traced(
+                "user_joined", self._handle_user_joined_channel
+            ),
+            on_app_joined=self._traced("app_joined", self._handle_app_joined_channel),
+        )
+        if self._active:
+            await self._ensure_channel_captures()
+            if self._activity_publisher is not None:
+                self._activity_publisher.start()
+        # Deliberately not awaited. Provisioning is one call per agent against
+        # the platform, and a rate-limited platform makes that minutes of
+        # mostly waiting — which would hold up the bridge coming online, and
+        # with it every other bridge behind it at startup and any request that
+        # restarts one. Messages do not depend on it: an agent is addressable
+        # by name whether or not its platform identity exists yet. Every
+        # process provisions, the adapter deciding how much a quiet one needs.
+        # Not yet on a shared connection that is not attached: every agent's
+        # call would fail, and attaching provisions them all. Guarded, since
+        # an attach while the adapter started may have begun a run already.
+        if not self._awaiting_shared_connection():
+            self._provision_identities_on_attach()
+        # Not awaited either: one platform read per channel, and nothing waits
+        # on it. Only where the bridge is held: one process is enough.
+        if self._active:
+            self._channel_type_refresh_task = asyncio.create_task(
+                self._run_channel_type_refresh()
+            )
+            # People who joined or left while the bridge was down, or before
+            # Switch was in the channel at all, are only found by asking.
+            self._sync_members_soon(None)
+
+    @property
+    def active(self) -> bool:
+        """Whether this process holds the bridge and listens for it."""
+        return self._active
+
+    def agents_changed(self, client_ids: Collection[str] | None = None) -> None:
+        """Agents were registered, renamed or deleted in this bridge's tenant,
+        maybe by another process: give the new ones their platform identities
+        here and let go of the deleted ones'. Only the agents of `client_ids`
+        are read again, or every agent when None. A run already going reads
+        them once it is done, in case it read them before the change."""
+        if client_ids is None or self._agent_view is None:
+            self._identities_stale = True
+        else:
+            self._identities_owed.update(client_ids)
+        if not self._awaiting_shared_connection():
+            self._start_identity_run()
+
+    def _awaiting_shared_connection(self) -> bool:
+        """Whether the bridge waits to be attached to its platform's shared
+        connection, which provisions the agents' identities once it is."""
+        return (
+            isinstance(self._adapter, SupportsSharedConnection)
+            and self._adapter.awaiting_shared_connection()
+        )
+
+    async def stop(self) -> None:
+        try:
+            if self._activity_publisher is not None:
+                await self._activity_publisher.stop()
+        finally:
+            # Closed whatever the publisher raised: the bridge's lease is let
+            # go of once this returns or raises, and the next holder's
+            # platform connection must not run beside this one.
+            if self._identity_task and not self._identity_task.done():
+                self._identity_task.cancel()
+            self._identity_task = None
+            if (
+                self._channel_type_refresh_task
+                and not self._channel_type_refresh_task.done()
+            ):
+                self._channel_type_refresh_task.cancel()
+            self._channel_type_refresh_task = None
+            for task in list(self._member_sync_tasks):
+                task.cancel()
+            self._member_sync_tasks.clear()
+            await self._adapter.stop()
+
+    # ── Startup loading ──────────────────────────────────────────────────────
+
+    async def _load_channel_map(self) -> None:
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            rooms = await self._room_store.get_by_bridge(session, self._bridge_id)
+        for room in rooms:
+            if room.external_channel_id:
+                self.add_room_mapping(
+                    room.id,
+                    room.transport_room_id,
+                    room.external_channel_id,
+                    room.tenant_id,
+                )
+
+    async def _room_tenant(self, room_id: str) -> str:
+        """The tenant `room_id` belongs to, resolved and cached.
+
+        Cached by room id rather than assumed to be this bridge's own tenant:
+        nothing here relies on a bridge never carrying rooms in more than one
+        tenant, only on a given room's tenant never changing once it exists —
+        the same invariant `_channel_to_room` already relies on for the
+        channel mapping.
+
+        A miss should not happen — `add_room_mapping` fills the tenant along
+        with the channel mapping, and this is only ever asked about a room
+        that has one — but if it does, the answer comes from the exemption
+        (`db/tenant_lookup.py`) rather than from a read of the row. Asking
+        "which tenant is this room in" while a tenant is bound would either
+        confirm the guess or return nothing, and the second reads as "no such
+        room" for a room that exists in another tenant. The whole point of
+        resolving is that the answer is not known yet.
+
+        This is the shape the exemption is for. The fallback needed one field
+        of one row, and the field was the tenant; it now reads no row at all.
+        """
+        cached = self._room_tenants.get(room_id)
+        if cached is not None:
+            return cached
+        tenant_id = await tenant_of_room(self._session_factory, room_id)
+        if tenant_id is None:
+            raise ValueError(f"Room not found: {room_id}")
+        self._room_tenants[room_id] = tenant_id
+        return tenant_id
+
+    async def _load_existing_human_actors(self) -> None:
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            users = await self._external_user_store.get_by_bridge(
+                session, self._bridge_id
+            )
+            client_records = {
+                user.client_id: await self._client_store.get(session, user.client_id)
+                for user in users
+            }
+
+        self._adapter.prime_mention_targets(
+            {user.external_username: user.external_user_id for user in users}
+        )
+
+        for user in users:
+            self._human_actors[user.external_user_id] = user.client_id
+
+            client = self._client_lifecycle.get(user.client_id)
+            if client is None:
+                record = client_records.get(user.client_id)
+                if record:
+                    client = self._client_lifecycle.start_client(record)
+
+            if client:
+                self._human_user_ids.add(client.transport_user_id)
+
+    def _provision_identities_on_attach(self) -> None:
+        """Run identity provisioning when a shared connection attaches.
+
+        A shared bridge started before the connection was up skipped the
+        start-time run, as it had no connection yet. Attaching gives it one,
+        so provision now — a fresh background task, not awaited, for the same
+        reason `start` gives. `start` and `agents_changed` begin their runs
+        here too, for the guard below.
+
+        Guarded against overwriting a still-running task. A run spends most
+        of its life in the agent read (`_create_agent_identities` awaits
+        `get_all` before the per-agent loop), and an attach can land while the
+        adapter is starting, before `start` asks for its own run, so a second
+        call during a run must not spawn a second provisioner: two concurrent
+        `create_agent_identity` calls can double a role through its
+        check-then-create window, and overwriting the handle would orphan the
+        task `stop` cancels. A run still going reaches the per-agent loop
+        against the connection as it is by then; one that has finished is
+        replaced.
+        """
+        self._identities_stale = True
+        self._start_identity_run()
+
+    def _start_identity_run(self) -> None:
+        if self._identity_task is not None and not self._identity_task.done():
+            return
+        self._identity_task = asyncio.create_task(self._run_agent_identities())
+
+    async def _run_agent_identities(self) -> None:
+        """Wrapper for the background provisioning task.
+
+        A bare create_task swallows whatever the coroutine raises, so anything
+        escaping the per-agent handling below would vanish without trace.
+        Cancellation is ordinary shutdown and says so quietly.
+
+        `no_tenant` for the same reason the bridge's own task does it: this is
+        a task, and a task keeps whatever context created it. The work inside
+        binds the bridge's tenant for itself."""
+        with no_tenant():
+            await self._run_agent_identities_unbound()
+
+    async def _run_agent_identities_unbound(self) -> None:
+        try:
+            while True:
+                if self._identities_stale:
+                    self._identities_stale = False
+                    self._identities_owed = set()
+                    await self._create_agent_identities()
+                elif self._identities_owed:
+                    owed, self._identities_owed = self._identities_owed, set()
+                    try:
+                        await self._update_agent_identities(owed)
+                    except BaseException:
+                        # Read again by the next run, whatever starts it.
+                        self._identities_owed |= owed
+                        raise
+                else:
+                    break
+        except asyncio.CancelledError:
+            logger.info(
+                "%s identity provisioning cancelled before finishing",
+                self._bridge_type,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "%s identity provisioning stopped unexpectedly", self._bridge_type
+            )
+
+    async def _create_agent_identities(self) -> None:
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            agents = await self._agent_store.get_all(session)
+        current = {agent.id: agent_identity(agent) for agent in agents}
+        self._agent_view = current
+        self._agent_of_client = {agent.client_id: agent.id for agent in agents}
+        await self._sync_agent_identities(current, sorted(self._provisioned_agents))
+
+    async def _update_agent_identities(self, client_ids: set[str]) -> None:
+        """`_create_agent_identities` for the agents of `client_ids` only:
+        their rows are read and the rest of the tenant's agents are taken as
+        this copy last read them, which with thousands of agents is the
+        difference between reading one row per change and every row."""
+        if self._agent_view is None:
+            await self._create_agent_identities()
+            return
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            agents = await self._agent_store.get_by_client_ids(
+                session, sorted(client_ids)
+            )
+        found = {agent.client_id: agent for agent in agents}
+        view = self._agent_view
+        changed: set[str] = set()
+        for client_id in client_ids:
+            agent = found.get(client_id)
+            known = self._agent_of_client.pop(client_id, None)
+            if known is not None:
+                view.pop(known, None)
+                changed.add(known)
+            if agent is not None:
+                self._agent_of_client[client_id] = agent.id
+                view[agent.id] = agent_identity(agent)
+                changed.add(agent.id)
+        await self._sync_agent_identities(
+            view, sorted(changed & self._provisioned_agents.keys())
+        )
+
+    async def _sync_agent_identities(
+        self, current: dict[str, AgentIdentity], compared: list[str]
+    ) -> None:
+        """Bring the platform in line with `current`, the tenant's agents:
+        the agents of `compared` this copy gave an identity to are renamed,
+        relabelled or let go of to match it, then every agent's identity is
+        provisioned."""
+        # Deleted, renamed or relabelled since the last run here, wherever that
+        # was served: a change served by another process reaches this copy of
+        # the bridge only through a re-read.
+        for agent_id in compared:
+            before = self._provisioned_agents[agent_id]
+            after = current.get(agent_id)
+            try:
+                if after is None:
+                    await self._adapter.remove_agent_identity(before)
+                elif after.name != before.name:
+                    await self._adapter.rename_agent_identity(before.name, after)
+                elif after != before:
+                    await self._adapter.update_agent_identity(after)
+            except Exception:
+                logger.exception(
+                    "Failed to bring the %s identity of agent %s up to date",
+                    self._bridge_type,
+                    before.name,
+                )
+            if after is None:
+                del self._provisioned_agents[agent_id]
+
+        failures = await self._adapter.sync_agent_identities(list(current.values()))
+        failed = {name for name, _ in failures}
+        any_new = False
+        for name, exc in failures:
+            # A refusal that needs a person (a handle taken in the workspace)
+            # comes back on every bridge start: a warning the first time this
+            # process sees it, debug after that.
+            seen = (self._bridge_id, name, str(exc))
+            first = seen not in _IDENTITY_FAILURES_SEEN
+            if first:
+                any_new = True
+                if len(_IDENTITY_FAILURES_SEEN) >= _IDENTITY_FAILURES_SEEN_MAX:
+                    _IDENTITY_FAILURES_SEEN.clear()
+                _IDENTITY_FAILURES_SEEN.add(seen)
+            logger.log(
+                logging.WARNING if first else logging.DEBUG,
+                "Failed to provision %s identity for agent %s: %s",
+                self._bridge_type,
+                name,
+                exc,
+                exc_info=exc if first else None,
+            )
+        for identity in current.values():
+            if identity.name not in failed:
+                self._provisioned_agents[identity.agent_id] = identity
+
+        # Counts calls that returned, not identities that now exist: an adapter
+        # that cannot provision at all reports that itself. Reporting the agent
+        # count regardless of failures would read as success on a run where
+        # every one of them failed.
+        if failures:
+            logger.log(
+                logging.WARNING if any_new else logging.INFO,
+                "Provisioned %s identities for %d agents; %d failed",
+                self._bridge_type,
+                len(current),
+                len(failures),
+            )
+        else:
+            logger.info(
+                "Provisioned %s identities for %d agents",
+                self._bridge_type,
+                len(current),
+            )
+
+    async def _ensure_channel_captures(self) -> None:
+        """Ask the adapter to (re)establish server-side message capture for this
+        bridge's channels. Runs on startup so capture self-heals after a restart
+        or a notification-URL change (e.g. a rotated tunnel). A no-op for
+        adapters that don't use expiring subscriptions."""
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            rooms = await self._room_store.get_by_bridge(session, self._bridge_id)
+        channels: list[tuple[str, str]] = []
+        for room in rooms:
+            if room.external_channel_id and room.channel_type:
+                channels.append((room.external_channel_id, room.channel_type))
+        if channels:
+            await self._adapter.ensure_channel_subscriptions(channels)
+
+    async def _run_channel_type_refresh(self) -> None:
+        """Wrapper for the background channel-type refresh; see
+        `_run_agent_identities` for why it exists and unbinds the tenant."""
+        with no_tenant():
+            try:
+                await self._refresh_channel_types()
+            except asyncio.CancelledError:
+                logger.info(
+                    "%s channel type refresh cancelled before finishing",
+                    self._bridge_type,
+                )
+                raise
+            except Exception:
+                logger.exception(
+                    "%s channel type refresh stopped unexpectedly", self._bridge_type
+                )
+
+    async def _refresh_channel_types(self) -> None:
+        """Have the adapter re-read the type of every channel this bridge's
+        live rooms are bound to, so quiet channels are corrected too."""
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            rooms = await self._room_store.get_by_bridge(session, self._bridge_id)
+        channel_ids = sorted(
+            {
+                room.external_channel_id
+                for room in rooms
+                if room.external_channel_id
+                and room.archived_at is None
+                and room.channel_type in ("channel_public", "channel_private")
+            }
+        )
+        if channel_ids:
+            await self._adapter.refresh_channel_types(channel_ids)
+
+    #: The most people one pass adds to one room. A channel bigger than this
+    #: (a large workspace's #general) is lined up in part, and the rest count
+    #: as in the room once they speak, as before.
+    MEMBER_SYNC_MAX_ADDS = 500
+    #: Seconds between channels in one pass, so a start over many rooms does
+    #: not crowd out the bot's other calls to its platform.
+    MEMBER_SYNC_PAUSE = 2.0
+    #: Seconds a pass waits to read the bridge's channels again after a read
+    #: failed.
+    MEMBER_SYNC_RETRY = 30.0
+
+    def _resync_members_requested(self, channel_ids: list[str]) -> None:
+        """The adapter saw something change who is in these channels (a
+        permission change on Discord): line their rooms up again, where this
+        process holds the bridge."""
+        if self._active:
+            self._sync_members_soon(channel_ids)
+
+    def _sync_members_soon(self, channel_ids: list[str] | None) -> None:
+        """Line rooms up with their channels' members in the background: the
+        channels given, or every live room's when None. One run per bridge
+        works through them one channel at a time, the channels given ahead of
+        what is left of a pass over every room, so the app added to a hundred
+        channels at once syncs them one after another, not a hundred runs side
+        by side, and a channel it was just added to is not left waiting behind
+        a whole pass. Nothing waits on it; `stop` cancels it."""
+        if channel_ids is None:
+            self._member_sync_everything = True
+        else:
+            self._member_sync_pending.update(dict.fromkeys(channel_ids))
+        if self._member_sync_running:
+            return
+        self._member_sync_running = True
+        task = asyncio.create_task(self._run_member_sync())
+        self._member_sync_tasks.add(task)
+        task.add_done_callback(self._member_sync_tasks.discard)
+
+    async def _run_member_sync(self) -> None:
+        """Wrapper for the background member sync; see `_run_agent_identities`
+        for why it exists and unbinds the tenant. One channel failing does not
+        stop the rest."""
+        with no_tenant():
+            try:
+                rest: list[str] = []
+                paused = False
+                while True:
+                    if self._member_sync_pending:
+                        channel_id = next(iter(self._member_sync_pending))
+                        del self._member_sync_pending[channel_id]
+                        if channel_id in rest:
+                            rest.remove(channel_id)
+                    elif self._member_sync_everything:
+                        try:
+                            rest = await self._live_channel_ids()
+                        except Exception:
+                            logger.exception(
+                                "Could not read which %s channels to line up with "
+                                "their rooms; trying again in %.0fs",
+                                self._bridge_type,
+                                self.MEMBER_SYNC_RETRY,
+                            )
+                            await asyncio.sleep(self.MEMBER_SYNC_RETRY)
+                            continue
+                        self._member_sync_everything = False
+                        continue
+                    elif rest:
+                        channel_id = rest.pop(0)
+                    else:
+                        return
+                    if paused:
+                        # Spread over time: each channel is platform calls the
+                        # bot's replies are waiting behind.
+                        await asyncio.sleep(self.MEMBER_SYNC_PAUSE)
+                    paused = True
+                    try:
+                        await self.sync_channel_members(channel_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "Could not line up %s channel %s's members with its room",
+                            self._bridge_type,
+                            channel_id,
+                        )
+            except asyncio.CancelledError:
+                logger.info(
+                    "%s member sync cancelled before finishing", self._bridge_type
+                )
+                raise
+            finally:
+                self._member_sync_running = False
+
+    async def _live_channel_ids(self) -> list[str]:
+        """The channels of the bridge's rooms that are not archived."""
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            rooms = await self._room_store.get_by_bridge(session, self._bridge_id)
+        return sorted(
+            {
+                room.external_channel_id
+                for room in rooms
+                if room.external_channel_id and room.archived_at is None
+            }
+        )
+
+    async def sync_channel_members(self, channel_id: str) -> None:
+        """Make a channel's room hold the people its platform says are in it.
+
+        Anyone in the channel and not in the room is added, as they would be
+        on speaking. Anyone in the room and no longer in the channel is taken
+        out, but only on a listing the adapter says is complete and that names
+        someone: a page that failed, or an empty answer from a bot that lost
+        sight of the channel, would otherwise empty the room. A platform that
+        cannot list members (Telegram) is left to its leave events.
+
+        Agents are never touched: they are not people, and the adapter leaves
+        them out of the listing.
+        """
+        room_ids = self._channel_to_room.get(channel_id)
+        if room_ids is None:
+            return
+        room_id, transport_room_id = room_ids
+        tenant_id = await self._room_tenant(room_id)
+        # Who the room holds is read before the platform is asked: someone who
+        # joins while the listing runs (Slack pages slowly) is added to the
+        # room by their join, and is missing from the listing. Read after it,
+        # they would be taken for gone and removed while still in the channel.
+        with tenant_scope(tenant_id):
+            async with tenant_session(self._session_factory, tenant_id) as session:
+                present = {
+                    person.external_user_id
+                    for person in await self._external_user_store.get_by_room(
+                        session, room_id
+                    )
+                    if person.bridge_id == self._bridge_id
+                }
+        listing = await self._adapter.list_channel_members(
+            channel_id, known_people=self._human_actors.keys()
+        )
+        if listing is None:
+            await self._sync_by_asking(channel_id, room_id, tenant_id)
+            return
+        with tenant_scope(tenant_id):
+            joining = [
+                (external_user_id, name)
+                for external_user_id, name in listing.members.items()
+                if external_user_id not in present
+            ]
+            if len(joining) > self.MEMBER_SYNC_MAX_ADDS:
+                logger.warning(
+                    "%s channel %s has %d people not yet in room %s; adding the "
+                    "first %d",
+                    self._bridge_type,
+                    channel_id,
+                    len(joining),
+                    room_id,
+                    self.MEMBER_SYNC_MAX_ADDS,
+                )
+                joining = joining[: self.MEMBER_SYNC_MAX_ADDS]
+            added = 0
+            for external_user_id, name in joining:
+                # An empty name is someone the adapter knew as a person from
+                # `known_people`; their identity exists, so no name is needed.
+                if not name and external_user_id not in self._human_actors:
+                    continue
+                if name and await self._is_registered_agent(name):
+                    continue
+                # Found already in the channel, not arriving now: history
+                # says they are here, and no agent is woken for each one.
+                if await self._ensure_human_in_room(
+                    external_user_id=external_user_id,
+                    external_username=name,
+                    room_id=room_id,
+                    transport_room_id=transport_room_id,
+                    quiet=True,
+                ):
+                    added += 1
+            gone: list[str] = []
+            if listing.complete and listing.members:
+                gone = sorted(present - set(listing.members))
+                if gone:
+                    await self._room_service.remove_people_from_room(room_id, gone)
+        if added or gone:
+            logger.info(
+                "Lined up room %s with %s channel %s: %d added, %d removed",
+                room_id,
+                self._bridge_type,
+                channel_id,
+                added,
+                len(gone),
+            )
+
+    async def _sync_by_asking(
+        self, channel_id: str, room_id: str, tenant_id: str
+    ) -> None:
+        """For a platform that cannot list a channel's members: ask about each
+        person in the room, and take out those the platform says are gone
+        (Telegram). Nobody is added, as the platform cannot say who else is
+        there."""
+        with tenant_scope(tenant_id):
+            async with tenant_session(self._session_factory, tenant_id) as session:
+                present = sorted(
+                    {
+                        person.external_user_id
+                        for person in await self._external_user_store.get_by_room(
+                            session, room_id
+                        )
+                        if person.bridge_id == self._bridge_id
+                    }
+                )
+            if not present:
+                return
+            gone = await self._adapter.members_gone(channel_id, present)
+            if gone:
+                await self._room_service.remove_people_from_room(room_id, sorted(gone))
+                logger.info(
+                    "Took %d people who left %s channel %s out of room %s",
+                    len(gone),
+                    self._bridge_type,
+                    channel_id,
+                    room_id,
+                )
+
+    async def _record_channel_type(
+        self, channel_id: str, channel_type: ChannelType
+    ) -> None:
+        """Correct rooms bound to a channel whose saved privacy the platform
+        contradicts. It matters beyond the label: moving a room to another
+        bridge keeps its saved type, so a private room saved as public would
+        get a public channel there."""
+        if channel_type not in ("channel_public", "channel_private"):
+            return
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            corrected = await self._room_store.correct_channel_type(
+                session,
+                bridge_id=self._bridge_id,
+                external_channel_id=channel_id,
+                channel_type=channel_type,
+            )
+            await session.commit()
+        for room_id in corrected:
+            logger.warning(
+                "Room %s was saved with the wrong privacy; %s reports its "
+                "channel %s as %s, and the room now says so",
+                room_id,
+                self._bridge_type,
+                channel_id,
+                channel_type,
+            )
+
+    async def _handle_channel_named(
+        self, channel_id: str, old_name: str, new_name: str
+    ) -> None:
+        """The platform reports this channel's name (renamed from `old_name`,
+        empty when the platform did not say, or unchanged). The room linked to
+        it follows when it is named after the channel (`NAME_SOURCE_KEY`
+        "channel" or "created"), or, from before that was kept, while its name
+        still matches the channel's old one (`RoomStore.follow_channel_name`).
+        Any other room keeps its name, and the channel's is recorded for
+        whoever wants to take it (`/rooms/{id}/sync-name`)."""
+        with tenant_scope(self._bridge_tenant_id):
+            async with tenant_session(
+                self._session_factory, self._bridge_tenant_id
+            ) as session:
+                room = await self._room_store.get_by_external_channel(
+                    session, bridge_id=self._bridge_id, external_channel_id=channel_id
+                )
+            if room is None:
+                return
+            if await self._room_service.follow_channel_name(
+                room.id,
+                old_name=old_name,
+                new_name=new_name,
+                bridge_display_name=self._bridge_display_name,
+                channel_name_for=self._adapter.channel_name_for,
+            ):
+                return
+            if (room.metadata_ or {}).get(LINKED_CHANNEL_NAME_KEY) != new_name:
+                await self._room_service.record_channel_name(room.id, new_name)
+
+    # ── Inbound (platform → room) ───────────────────────────────────────────
+
+    async def _agent_presentation(self, agent_name: str) -> AgentPresentation | None:
+        """How an agent is presented — its label and its icon — off one row.
+
+        Installed on the adapter as its presentation resolver. A name matching
+        no agent — an alias, or a bot the platform reports that Switch does not
+        own — yields None rather than an error, since the caller only wants to
+        know whether to override what it already has. Either field being None
+        within a hit means the same thing one field down: the agent was given
+        no value, and the adapter's default stands.
+
+        Installed on the adapter, so it is called from the adapter's own task
+        with nothing bound rather than through `_traced` — hence the explicit
+        bind. Agent names are unique per tenant, not globally, so an unscoped
+        read here would raise `MultipleResultsFound` the day a second tenant
+        has an agent of the same name.
+        """
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            agent = await self._agent_store.get_by_name(session, agent_name)
+        if agent is None:
+            return None
+        return AgentPresentation(
+            display_name=agent.display_name, icon_url=agent.icon_url
+        )
+
+    async def _is_registered_agent(self, name: str) -> bool:
+        """Whether `name` is a registered Switch agent. Switch creates each
+        bridge bot with username == agent name, so a bridged agent's bot
+        account resolves here — letting us keep it out of the external-user
+        path while leaving third-party bots and humans alone."""
+        async with self._session_factory() as session:
+            agent = await self._agent_store.get_by_name(session, name)
+        return agent is not None
+
+    async def _maybe_guide_self_mention(
+        self, msg: InboundMessage, room_id: str
+    ) -> None:
+        """When a user tags the bridge bot itself but the bot is not an alias
+        for any agent in this room, post guidance instead of letting the
+        mention fall through silently. A bot mention that IS an alias routes to
+        the aliased agent via the normal path, so it is left alone."""
+        token = msg.self_mention_token
+        if token is None:
+            return
+        async with self._session_factory() as session:
+            if await self._room_store.get_agent_id_by_alias(session, room_id, token):
+                return
+            agent_ids = await self._room_store.get_agent_ids(session, room_id)
+            agents: list[tuple[str, str]] = []
+            for aid in agent_ids:
+                agent = await self._agent_store.get(session, aid)
+                if agent is not None:
+                    agents.append((agent.name, agent.description))
+
+        app_mention = self._adapter.render_app_mention(token)
+        if agents:
+            agent_list = "\n".join(
+                f"• @{name} — {description}" for name, description in agents
+            )
+        else:
+            agent_list = "_No agents are in this channel yet._"
+        content = (
+            f"👋 You tagged {app_mention} directly — I'm not linked to an agent "
+            "in this channel yet.\n\n"
+            f"**Agents you can tag directly:**\n{agent_list}"
+        )
+        # The `!set-alias` shortcut only makes sense when the bot handle is a
+        # valid alias token. Some platforms (e.g. Teams) use a bot id containing
+        # characters an alias can't hold (a `:`), so we omit the line there —
+        # tagging an agent by name (above) works regardless.
+        try:
+            validate_alias_format(token)
+        except AliasError:
+            pass
+        else:
+            content += (
+                "\n\n**To make me an agent's entry point**, copy the line below and "
+                "swap in the agent's name — after that, tagging me here routes to "
+                f"that agent:\n!set-alias @agent_name {app_mention}"
+            )
+        thread_root_id = msg.root_id or msg.message_ref
+        await self._adapter.admin_message(
+            msg.channel_id,
+            content,
+            thread_root_id,
+            message_type=AdminMessageType.SELF_MENTION_UNALIASED.value,
+        )
+
+    async def _resolve_self_mention_target(
+        self, msg: InboundMessage, room_id: str
+    ) -> str | None:
+        """The agent a bot @mention should address, or None.
+
+        A bot mention resolves to an agent when the bot handle is that agent's
+        room alias (matching Slack's behaviour), or — the common single-agent
+        case — when the room holds exactly one agent. Zero or several unaliased
+        agents are ambiguous, so we return None and let the caller post guidance.
+        """
+        token = msg.self_mention_token
+        if token is None:
+            return None
+        async with self._session_factory() as session:
+            agent_id = await self._room_store.get_agent_id_by_alias(
+                session, room_id, token
+            )
+            if agent_id is None:
+                agent_ids = await self._room_store.get_agent_ids(session, room_id)
+                if len(agent_ids) == 1:
+                    agent_id = agent_ids[0]
+            if agent_id is None:
+                return None
+            agent = await self._agent_store.get(session, agent_id)
+        return agent.name if agent is not None else None
+
+    async def _remember_lobby_sender(self, sender_id: str, sender_name: str) -> None:
+        """Know someone who wrote to the app directly, on a platform with no
+        directory.
+
+        There, the only people Switch can offer to link are the ones it has
+        seen, and a direct message to the bot (pressing Start on Telegram) is
+        the first thing a new person does. Recording them then is what lets
+        Console say "Is this you?" before they have joined any group, and lets
+        a link code sent in that same chat find their account.
+        """
+        if self._adapter.supports_directory_search:
+            return
+        await self.ensure_external_user(
+            external_user_id=sender_id, external_username=sender_name
+        )
+
+    async def _reply_target(
+        self, room_id: str, thread_root_id: str | None, content: str
+    ) -> str | None:
+        """The agent a reply to one of the app's messages addresses, or None.
+
+        On a platform where a reply answers one message (Telegram), a reply to
+        an agent's message is said to that agent, as a mention would be, and
+        in a group whose bot sees only replies and commands it is the one way
+        to say anything to it. A message that names an agent of the room is
+        left to that, and a reply to something no agent posted (a notice, or
+        a message Switch never mapped) goes to the room's agent when it has
+        exactly one, the rule a mention of the bot follows.
+        """
+        body = strip_emphasis(content)
+        async with self._session_factory() as session:
+            agents = [
+                agent
+                for agent in [
+                    await self._agent_store.get(session, agent_id)
+                    for agent_id in await self._room_store.get_agent_ids(
+                        session, room_id
+                    )
+                ]
+                if agent is not None
+            ]
+            if any(mention_regex(agent.name).search(body) for agent in agents):
+                return None
+            replied = (
+                await self._message_store.get_by_transport_event_id(
+                    session, thread_root_id
+                )
+                if thread_root_id is not None
+                else None
+            )
+        author = next(
+            (
+                agent
+                for agent in agents
+                if replied is not None and agent.client_id == replied.sender_client_id
+            ),
+            None,
+        )
+        if author is not None:
+            return author.name
+        return agents[0].name if len(agents) == 1 else None
+
+    async def _handle_lobby_message(self, msg: InboundMessage) -> None:
+        """The Slack app's DM ("lobby") is deprecated for talking to agents.
+        Reply with a pointer to the onboarding docs instead of routing."""
+        thread_root_id = msg.root_id or msg.message_ref
+        # Where saying hello here is how Switch comes to know someone, it is
+        # answered as the hello it is rather than as a mistake.
+        notice = (
+            _LOBBY_DEPRECATION_NOTICE
+            if self._adapter.supports_directory_search
+            else _LOBBY_HELLO
+        )
+        await self._adapter.admin_message(msg.channel_id, notice, thread_root_id)
+
+    async def _handle_inbound_message(self, msg: InboundMessage) -> str | None:
+        """Write a platform message into its room as its sender, and return
+        the event it became, or None when it was not relayed.
+
+        A room that is frozen or archived takes no posts
+        (`room_read_only.py`): the router refuses the row, and the sender is
+        told their message did not reach the room (`_tell_read_only`), as
+        they are told of a Switch Trust block.
+        """
+        logger.debug(
+            "[BRIDGE-IN] channel=%s sender=%s content=%s",
+            msg.channel_id,
+            msg.sender_name,
+            msg.content[:80],
+        )
+        if await self._is_registered_agent(msg.sender_name):
+            # A bridged Switch agent's own message echoed back from the platform.
+            # The agent posts natively in the Switch room (that is where agents
+            # see each other), so re-importing the echo would double-post it and spawn a
+            # duplicate "user" identity for the agent. Drop it. Note
+            # this is by *name*, so genuine third-party bots and humans still
+            # bridge in normally.
+            logger.debug(
+                "[BRIDGE-IN] dropping echo from Switch agent %s", msg.sender_name
+            )
+            return None
+        if msg.channel_type == "lobby":
+            # The app's direct messages ("lobby") are not a place to talk to
+            # agents: point the user at the docs instead of auto-creating a room
+            # and routing the message.
+            await self._remember_lobby_sender(msg.sender_id, msg.sender_name)
+            await self._handle_lobby_message(msg)
+            return None
+        # An answer typed in words, or a word that a card is waiting. It does
+        # not consume the message: the room still sees what was said.
+        answered_card = await self._handle_text_answer(msg)
+        room_ids = self._channel_to_room.get(msg.channel_id)
+        if room_ids is None:
+            lock = self._channel_locks.setdefault(msg.channel_id, asyncio.Lock())
+            async with lock:
+                room_ids = self._channel_to_room.get(msg.channel_id)
+                if room_ids is None:
+                    room_ids = await self._create_room_for_channel(
+                        channel_id=msg.channel_id,
+                        channel_type=msg.channel_type,
+                        agent_name=msg.agent_name,
+                        sender_name=msg.sender_name,
+                        channel_name=msg.channel_name,
+                    )
+            if room_ids is None:
+                return None
+
+        room_id, transport_room_id = room_ids
+
+        # A bot @mention carries no agent name in its text (the platform tags the
+        # bot, not the agent). Resolve which agent it addresses so we can inject
+        # an `@<agent>` the addressing layer matches on; if it can't be resolved,
+        # fall back to guidance.
+        mention_target: str | None = None
+        if msg.self_mention_token is not None:
+            mention_target = await self._resolve_self_mention_target(msg, room_id)
+            if mention_target is None:
+                await self._maybe_guide_self_mention(msg, room_id)
+
+        await self._repair_placeholder_username(msg.sender_id, msg.sender_name)
+        human_actor = await self._ensure_human_in_room(
+            external_user_id=msg.sender_id,
+            external_username=msg.sender_name,
+            room_id=room_id,
+            transport_room_id=transport_room_id,
+        )
+        if human_actor is None:
+            return None
+
+        content = self._adapter.translate_inbound(msg.content)
+
+        # Bridge threads inbound: if the external post replied into a thread,
+        # resolve that external root to the room event we bridged for it.
+        thread_root_id: str | None = None
+        if msg.root_id is not None:
+            thread_root_id = await self._event_for_external_post(msg.root_id)
+            if thread_root_id is None:
+                logger.info(
+                    "[BRIDGE-IN] no room message mapped for external root %s; "
+                    "posting top-level in room %s",
+                    msg.root_id,
+                    transport_room_id,
+                )
+
+        # A reply to the app's own message answers whoever posted it. An answer
+        # to a card is the card's, not a message to its agent.
+        if mention_target is None and msg.replies_to_app and not answered_card:
+            mention_target = await self._reply_target(room_id, thread_root_id, content)
+
+        if mention_target is not None and (
+            mention_regex(mention_target).search(strip_emphasis(content)) is None
+        ):
+            content = f"@{mention_target} {content}"
+        logger.debug(
+            "[BRIDGE-IN] writing to room=%s as human=%s attachments=%d",
+            transport_room_id,
+            human_actor.transport_user_id,
+            len(msg.attachments),
+        )
+
+        # An attachment the platform offered but we could not relay must be
+        # visible in the room, not swallowed. Append it to the message body so
+        # both the agent and the humans see that a file went missing.
+        if msg.attachment_failures:
+            notes = "\n".join(
+                f"_attachment not relayed: {failure.filename} — {failure.reason}_"
+                for failure in msg.attachment_failures
+            )
+            content = f"{content}\n{notes}" if content.strip() else notes
+
+        # The room's own workspace, whose organization's policy applies: a
+        # channel's first message runs in the bridge's until its room exists.
+        tenant_id = await self._room_tenant(room_id)
+        if not msg.attachments:
+            check = await check_message(
+                self._trust_client,
+                self._session_factory,
+                tenant_id=tenant_id,
+                role="user",
+                content=content,
+                room_id=room_id,
+            )
+            # A REDACTED verdict with nothing to redact with is not safe to
+            # treat as a pass: sending the original content then would be
+            # indistinguishable from not checking at all, so it is handled
+            # like a block.
+            if check.blocked or (
+                check.outcome == "redacted" and check.redacted_content is None
+            ):
+                logger.warning(
+                    "[BRIDGE-IN] message from %s not relayed — Switch Trust "
+                    "outcome=%s (policy=%s) — room %s",
+                    msg.sender_name,
+                    check.outcome,
+                    check.policy_id,
+                    transport_room_id,
+                )
+                await self._post_sender_notice(
+                    msg,
+                    "🚫 Your message was blocked by Switch Trust and was not "
+                    "delivered to the room. You can still see it, but agents "
+                    "can't access it.",
+                    AdminMessageType.TRUST_BLOCKED,
+                )
+                return None
+            if check.redacted_content is not None:
+                content = check.redacted_content
+            annotation = trust_annotation(check)
+            if annotation is not None:
+                content = f"{content}\n\n{annotation}"
+            _mark_sending()
+            try:
+                with writes_derived_from(
+                    human_actor.client_id,
+                    _post_source(self._bridge_id, msg.channel_id, msg.message_ref),
+                ):
+                    event_id = await human_actor.send_message(
+                        transport_room_id,
+                        content,
+                        format="markdown",
+                        thread_root_id=thread_root_id,
+                        metered=True,
+                        extra_content=_inbound_extra_content(msg, check),
+                    )
+            except RoomReadOnly as refused:
+                await self._tell_read_only(msg, refused)
+                return None
+            if event_id is None:
+                logger.error(
+                    "[BRIDGE-IN] failed to relay message from %s into room %s — "
+                    "it will not reach the room",
+                    msg.sender_name,
+                    transport_room_id,
+                )
+                return None
+            # Tell the sender what happened only now that the message is
+            # actually confirmed to have reached the room — posting this
+            # beforehand risks telling them their message was flagged/
+            # redacted when it never got there at all.
+            if check.redacted_content is not None:
+                redaction_notice = trust_redaction_notice(check)
+                if redaction_notice is not None:
+                    await self._post_sender_notice(
+                        msg, redaction_notice, AdminMessageType.TRUST_REDACTED
+                    )
+            if annotation is not None:
+                # The room itself never relays a human-authored event back out
+                # to a platform (see handle_outbound_message's human-sender
+                # skip), so without this the sender would never see the
+                # annotation their own client just appended to their message.
+                notice_type = (
+                    AdminMessageType.TRUST_ALERTED
+                    if check.outcome == "alerted"
+                    else AdminMessageType.TRUST_ERRORED
+                )
+                await self._post_sender_notice(msg, annotation, notice_type)
+            # Record the correlation so a later reply (either direction) threads.
+            await self._record_message_map(
+                external_channel_id=msg.channel_id,
+                transport_event_id=event_id,
+                external_post_id=msg.message_ref,
+            )
+            return event_id
+
+        # A message with files is checked as a whole before anything is
+        # uploaded: the typed text exactly as above, and each file through the
+        # text it carries (`trust/attachments.py`), so a refusal of either
+        # leaves nothing of the message in the room.
+        caption_check: TrustCheckResult | None = None
+        files_check = AttachmentsVerdict()
+        if await trust_is_active(self._trust_client, tenant_id):
+            files = [(a.data, a.filename, a.mimetype) for a in msg.attachments]
+            files_check_task = check_attachments(
+                self._trust_client,
+                self._session_factory,
+                tenant_id=tenant_id,
+                role="user",
+                files=files,
+                room_id=room_id,
+            )
+            if content.strip():
+                caption_check, files_check = await asyncio.gather(
+                    check_message(
+                        self._trust_client,
+                        self._session_factory,
+                        tenant_id=tenant_id,
+                        role="user",
+                        content=content,
+                        room_id=room_id,
+                    ),
+                    files_check_task,
+                )
+            else:
+                files_check = await files_check_task
+        caption_refused = caption_check is not None and (
+            caption_check.blocked
+            or (
+                caption_check.outcome == "redacted"
+                and caption_check.redacted_content is None
+            )
+        )
+        if caption_refused or files_check.blocked:
+            logger.warning(
+                "[BRIDGE-IN] message with %d attachment(s) from %s not relayed: "
+                "Switch Trust text outcome=%s, files: %s, room %s",
+                len(msg.attachments),
+                msg.sender_name,
+                caption_check.outcome if caption_check is not None else "unchecked",
+                "; ".join(files_check.block_reasons) or "not blocked",
+                transport_room_id,
+            )
+            if files_check.blocked:
+                notice = (
+                    "🚫 Your message was blocked by Switch Trust and was not "
+                    f"delivered to the room: {'; '.join(files_check.block_reasons)}. "
+                    "You can still see it, but agents can't access it."
+                )
+            else:
+                notice = (
+                    "🚫 Your message was blocked by Switch Trust and was not "
+                    "delivered to the room. You can still see it, but agents "
+                    "can't access it."
+                )
+            await self._post_sender_notice(msg, notice, AdminMessageType.TRUST_BLOCKED)
+            return None
+        if caption_check is not None and caption_check.redacted_content is not None:
+            content = caption_check.redacted_content
+        caption_annotation = (
+            trust_annotation(caption_check) if caption_check is not None else None
+        )
+        trust_notes = [
+            *([caption_annotation] if caption_annotation is not None else []),
+            *files_check.notes,
+        ]
+        if trust_notes:
+            notes_text = "\n".join(trust_notes)
+            content = f"{content}\n\n{notes_text}" if content.strip() else notes_text
+
+        # Caption convention: the text rides as the caption on the first
+        # attachment so "text + one image" reaches the agent as a single event;
+        # remaining attachments are sent as bare media events. The first media
+        # event stands in for the post for threading / correlation purposes.
+        caption = content if content.strip() else None
+        first_event_id: str | None = None
+        total = len(msg.attachments)
+        # A platform post hands us all its files at once, so the group is known
+        # up front — no waiting on the receiving side to learn how many to
+        # expect. The room carries them as `total` events sharing this id.
+        # Derived from the post, as the files' rows are: a second delivery of
+        # a post whose first stopped partway writes the files still missing
+        # into the same group, which then completes.
+        source = _post_source(self._bridge_id, msg.channel_id, msg.message_ref)
+        group_id = str(uuid.uuid5(uuid.NAMESPACE_URL, source)) if total > 1 else None
+        _mark_sending()
+        for index, attachment in enumerate(msg.attachments):
+            media_uri = await human_actor.upload_media(
+                attachment.data, attachment.mimetype, attachment.filename
+            )
+            msgtype = (
+                "m.image" if attachment.mimetype.startswith("image/") else "m.file"
+            )
+            # Numbered from the post and the file's place in it, as the text
+            # above is, so a second delivery of the post writes no file twice.
+            try:
+                with writes_derived_from(human_actor.client_id, f"{source}\x1f{index}"):
+                    event_id = await human_actor.send_media(
+                        transport_room_id,
+                        media_uri,
+                        attachment.filename,
+                        attachment.mimetype,
+                        len(attachment.data),
+                        msgtype=msgtype,
+                        caption=caption if index == 0 else None,
+                        thread_root_id=thread_root_id,
+                        group=(
+                            {"id": group_id, "index": index, "total": total}
+                            if group_id is not None
+                            else None
+                        ),
+                        metered=True,
+                        extra_content=_inbound_extra_content(msg, caption_check),
+                    )
+            except RoomReadOnly as refused:
+                await self._tell_read_only(msg, refused)
+                return None
+            if event_id is None:
+                logger.error(
+                    "[BRIDGE-IN] failed to relay attachment %s from %s into room %s",
+                    attachment.filename,
+                    msg.sender_name,
+                    transport_room_id,
+                )
+            if index == 0:
+                first_event_id = event_id
+
+        if first_event_id is not None:
+            # As for a text-only message, the sender hears what Switch Trust
+            # did only once the message is confirmed in the room.
+            if caption_check is not None and caption_check.redacted_content is not None:
+                redaction_notice = trust_redaction_notice(caption_check)
+                if redaction_notice is not None:
+                    await self._post_sender_notice(
+                        msg, redaction_notice, AdminMessageType.TRUST_REDACTED
+                    )
+            if trust_notes:
+                flagged = files_check.flagged or (
+                    caption_check is not None and caption_check.outcome == "alerted"
+                )
+                await self._post_sender_notice(
+                    msg,
+                    "\n".join(trust_notes),
+                    AdminMessageType.TRUST_ALERTED
+                    if flagged
+                    else AdminMessageType.TRUST_ERRORED,
+                )
+            await self._record_message_map(
+                external_channel_id=msg.channel_id,
+                transport_event_id=first_event_id,
+                external_post_id=msg.message_ref,
+            )
+        return first_event_id
+
+    async def _tell_read_only(self, msg: InboundMessage, refused: RoomReadOnly) -> None:
+        logger.warning(
+            "[BRIDGE-IN] message from %s in channel %s not relayed: the room is %s",
+            msg.sender_name,
+            msg.channel_id,
+            refused.state,
+        )
+        await self._post_sender_notice(
+            msg, _read_only_notice(refused), AdminMessageType.ROOM_READ_ONLY
+        )
+
+    async def _post_sender_notice(
+        self, msg: InboundMessage, body: str, message_type: AdminMessageType
+    ) -> None:
+        """Tell the sender, and only the sender, what happened to their
+        message: what Switch Trust did with it (blocked, redacted, flagged, or
+        not fully checked), or that its room takes no posts.
+
+        Each of these is about what one person wrote, so it goes to them the
+        way the platform allows (`private_notice_delivery`). Where it has no
+        private route, or the private one fails, the notice is posted in the
+        channel and a warning says everyone there saw it: a sender left not
+        knowing their message was blocked is worse than a notice others can
+        read. In a direct conversation the channel is already private. An
+        app's post, or one from an account many people share (Telegram's
+        stand-in for anonymous admins), has no one person to reach, so its
+        notice goes straight to the channel. Never lets a failed notice take
+        the inbound message down with it, which mirrors
+        `AgentCore._post_trust_blocked_notice`."""
+        delivery = self._adapter.private_notice_delivery
+        no_one_to_reach = (
+            msg.sender_is_app
+            or self._adapter.unlinkable_account_reason(msg.sender_id) is not None
+        )
+        if msg.channel_type != "direct":
+            if no_one_to_reach:
+                logger.info(
+                    "The %s notice for %s goes in channel %s: an "
+                    "app or a shared account has no one person to tell",
+                    message_type.value,
+                    msg.sender_name,
+                    msg.channel_id,
+                )
+            elif delivery == "in_channel":
+                logger.warning(
+                    "%s has no way to reach one person privately: posting the "
+                    "%s notice for %s in channel %s, where "
+                    "everyone in it sees it",
+                    self._adapter.platform_name,
+                    message_type.value,
+                    msg.sender_name,
+                    msg.channel_id,
+                )
+            else:
+                try:
+                    await self._adapter.notify_privately(
+                        channel_id=msg.channel_id,
+                        channel_name=msg.channel_name,
+                        user_id=msg.sender_id,
+                        content=body,
+                        # Where the sender is looking: their thread, or the
+                        # channel itself for a top-level message, since a
+                        # private notice opens no thread anyone would see.
+                        thread_root_id=msg.root_id,
+                    )
+                    return
+                except PrivateNoticeRefused as refused:
+                    logger.warning(
+                        "%s would not let the bot reach %s privately (%s): "
+                        "posting the %s notice in channel %s "
+                        "instead, where everyone in it sees it",
+                        self._adapter.platform_name,
+                        msg.sender_name,
+                        refused,
+                        message_type.value,
+                        msg.channel_id,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Could not send the %s notice to %s by %s: "
+                        "posting it in channel %s instead, where everyone in it "
+                        "sees it",
+                        message_type.value,
+                        msg.sender_name,
+                        delivery,
+                        msg.channel_id,
+                        exc_info=True,
+                    )
+        try:
+            await self._adapter.admin_message(
+                msg.channel_id,
+                body,
+                msg.root_id or msg.message_ref,
+                message_type=message_type.value,
+            )
+        except Exception:
+            logger.warning(
+                "Could not post a sender notice to channel %s",
+                msg.channel_id,
+                exc_info=True,
+            )
+
+    async def _handle_account_command(self, cmd: InboundCommand) -> None:
+        """A chat account confirming, listing or dropping its own links,
+        answered here rather than in a room (CHOO-4121).
+
+        None of it is about a room, so no room is made or needed for the
+        conversation it was typed in. The account is the one the platform says
+        sent the command, and only it is touched.
+
+        A slash command, a button or a direct conversation reaches this server
+        alone. A command typed in a channel may reach the apps of other Switch
+        servers in the same workspace as well, so there only a server with
+        something to say about the account answers.
+        """
+        only_here = cmd.reply_ref is not None or cmd.channel_type in (
+            "direct",
+            "lobby",
+        )
+        reply: str | None
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            account = await self._external_user_store.get_by_external_id(
+                session, self._bridge_id, cmd.sender_id
+            )
+            if cmd.command == "link-account":
+                code = cmd.args.strip()
+                if not code:
+                    reply = LINK_USAGE
+                elif account is None:
+                    # A link is only ever waiting for an account Switch has a
+                    # record of, so a code from one it has none of matches
+                    # nothing.
+                    reply = CODE_REFUSED if only_here else None
+                else:
+                    reply = await confirm_with_code(
+                        session,
+                        external_user_store=self._external_user_store,
+                        user_store=self._user_store,
+                        account=account,
+                        account_name=self._adapter.known_user_label(
+                            account.external_user_id, account.external_username
+                        ).display_name,
+                        code=code,
+                        only_here=only_here,
+                    )
+            elif account is None:
+                reply = NOT_LINKED if only_here else None
+            else:
+                reply = await unlink_account(
+                    session,
+                    external_user_store=self._external_user_store,
+                    user_store=self._user_store,
+                    account=account,
+                    wanted=cmd.args,
+                    only_here=only_here,
+                )
+        if reply is None:
+            logger.info(
+                "Left %s from %s in channel %s unanswered: nothing on this server "
+                "is about that account, and another Switch server in the "
+                "workspace may have it",
+                cmd.command,
+                cmd.sender_name,
+                cmd.channel_id,
+            )
+            return
+        # After the session has closed: a rejected code may have locked the
+        # request it was checked against.
+        await self._adapter.answer_command(cmd, reply)
+
+    async def _handle_inbound_command(self, cmd: InboundCommand) -> None:
+        if cmd.channel_type == "lobby":
+            await self._remember_lobby_sender(cmd.sender_id, cmd.sender_name)
+        if cmd.command in ACCOUNT_COMMANDS:
+            await self._handle_account_command(cmd)
+            return
+        if cmd.channel_type == "lobby":
+            # A direct chat with the app is never a room: making one would put
+            # every agent in it. Start is how a person first says hello there.
+            await self._adapter.admin_message(
+                cmd.channel_id,
+                # Where there is no directory (Telegram) the hello's advice
+                # is the one that works: an @-mention alone does not reach a
+                # bot with Group Privacy on, a reply to an agent's message does.
+                _LOBBY_HELLO
+                if cmd.command == "start" or not self._adapter.supports_directory_search
+                else _LOBBY_DEPRECATION_NOTICE,
+                cmd.root_id or cmd.message_ref,
+            )
+            return
+        room_ids = self._channel_to_room.get(cmd.channel_id)
+        if room_ids is None:
+            lock = self._channel_locks.setdefault(cmd.channel_id, asyncio.Lock())
+            async with lock:
+                room_ids = self._channel_to_room.get(cmd.channel_id)
+                if room_ids is None:
+                    room_ids = await self._create_room_for_channel(
+                        channel_id=cmd.channel_id,
+                        channel_type=cmd.channel_type,
+                        agent_name=cmd.agent_name,
+                        sender_name=cmd.sender_name,
+                        channel_name=cmd.channel_name,
+                        inviting_an_agent=cmd.command == "invite-agent",
+                    )
+            if room_ids is None:
+                return
+        room_id, transport_room_id = room_ids
+
+        human_actor = await self._ensure_human_in_room(
+            external_user_id=cmd.sender_id,
+            external_username=cmd.sender_name,
+            room_id=room_id,
+            transport_room_id=transport_room_id,
+        )
+        if human_actor is None:
+            return
+
+        # Where the command's result should thread. A command typed inside an
+        # existing thread must thread under that thread's ROOT post (root_id) —
+        # the command post itself is a mid-thread reply and a reply cannot be a
+        # Mattermost RootId. A top-level command starts its own thread, rooted
+        # at the command post (message_ref).
+        thread_root_post = cmd.root_id or cmd.message_ref
+        existing_root: str | None = None
+        if thread_root_post is not None:
+            existing_root = await self._event_for_external_post(thread_root_post)
+
+        content: dict[str, object] = {
+            "command": cmd.command,
+            "args": self._adapter.translate_inbound(cmd.args),
+            "user_id": human_actor.transport_user_id,
+            "user_name": cmd.sender_name,
+        }
+        # If the thread root is already bridged, relate the command event to it
+        # so the result threads onto the existing room root (which resolves
+        # back to a valid Mattermost root post). Otherwise the command event
+        # itself anchors the thread (mapping recorded below).
+        if existing_root is not None:
+            content["m.relates_to"] = {
+                "rel_type": "m.thread",
+                "event_id": existing_root,
+            }
+
+        # A command post the platform delivers again (`_post_source`) is
+        # written, and so run, once. One without a post id cannot be told
+        # apart from another, and is written each time.
+        derived_from = (
+            contextlib.nullcontext()
+            if cmd.message_ref is None
+            else writes_derived_from(
+                human_actor.client_id,
+                _post_source(self._bridge_id, cmd.channel_id, cmd.message_ref),
+            )
+        )
+        try:
+            with derived_from:
+                event_id = await human_actor.send_event(
+                    transport_room_id, "com.switch.command", content
+                )
+        except RoomReadOnly as refused:
+            logger.warning(
+                "Command %s from %s in channel %s not run: the room is %s",
+                cmd.command,
+                cmd.sender_name,
+                cmd.channel_id,
+                refused.state,
+            )
+            await self._adapter.answer_command(cmd, _read_only_notice(refused))
+            return
+        except TransportError as exc:
+            logger.error(
+                "Failed to bridge command %s into %s: %s",
+                cmd.command,
+                transport_room_id,
+                exc,
+            )
+            return
+
+        # No bridged room event for the thread root yet: map the command event
+        # to it so a result threaded under the command resolves back to a valid
+        # Mattermost root post (the command post for a top-level command, or the
+        # thread root for an in-thread command whose root we hadn't recorded).
+        if existing_root is None and thread_root_post is not None:
+            # Anchor in memory before the DB write: the write awaits a query that
+            # yields the loop, and a fast reply (e.g. !help) relayed in that gap
+            # would miss the row and land at the channel root. Popped on commit.
+            self._prerecord_message_map(event_id, thread_root_post)
+            try:
+                await self._record_message_map(
+                    external_channel_id=cmd.channel_id,
+                    transport_event_id=event_id,
+                    external_post_id=thread_root_post,
+                )
+            finally:
+                self._pending_message_maps.pop(event_id, None)
+
+    async def _owner_from_platform_account(
+        self, external_user_id: str | None, channel_id: str
+    ) -> str | None:
+        """The Switch user who linked the platform account `external_user_id`,
+        to own a room that account brought Switch into. None when the platform
+        did not say who, nobody has linked the account, or more than one
+        person has, since then nobody can tell which of them it was.
+
+        Only claimants who still belong to the bridge's workspace count: a
+        former member who linked the account doesn't own a room in a
+        workspace they've left.
+
+        A room left without an owner is changed only by admins, so the cases
+        someone may ask about (an unlinked or shared account) are logged with
+        the reason. A platform that never says who added Switch is expected,
+        and only noted at debug level."""
+        if external_user_id is None:
+            logger.debug(
+                "Channel %s gets a room with no owner: the platform did not say "
+                "who added Switch",
+                channel_id,
+            )
+            return None
+        users = UserStore()
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            account = await self._external_user_store.get_by_external_id(
+                session, self._bridge_id, external_user_id
+            )
+            claimants: list[str] = []
+            if account is not None:
+                for user_id in await self._external_user_store.claimant_ids(
+                    session, account.id
+                ):
+                    role = await users.effective_tenant_role(
+                        session, self._bridge_tenant_id, user_id
+                    )
+                    if role is not None:
+                        claimants.append(user_id)
+        if len(claimants) == 1:
+            return claimants[0]
+        logger.warning(
+            "Channel %s gets a room with no owner, so only workspace admins can "
+            "change it: %s",
+            channel_id,
+            "the account that added Switch is not linked to a Switch user in "
+            "this workspace"
+            if not claimants
+            else f"{len(claimants)} Switch users have linked the account that "
+            "added Switch, so it is not clear which one did",
+        )
+        return None
+
+    async def _handle_agent_joined_channel(self, join: InboundAgentJoin) -> None:
+        lock = self._channel_locks.setdefault(join.channel_id, asyncio.Lock())
+        async with lock:
+            await self._handle_agent_joined_channel_locked(join)
+
+    async def _handle_agent_joined_channel_locked(self, join: InboundAgentJoin) -> None:
+        logger.debug("Handling agent join to channel %s", join.channel_id)
+        async with self._session_factory() as session:
+            agent = await self._agent_store.get_by_name(session, join.agent_name)
+        if agent is None:
+            # Agent joins can arrive for a name we no longer recognise (e.g. a
+            # stale bot->agent mapping in the adapter for a deleted agent). Skip
+            # it rather than letting room provisioning fail on an unknown agent
+            # name downstream.
+            logger.warning(
+                "Ignoring agent join for unknown agent '%s' on channel %s",
+                join.agent_name,
+                join.channel_id,
+            )
+            return
+        existing = self._channel_to_room.get(join.channel_id)
+        if existing is not None:
+            logger.debug("Room already exist, add %s to channel", join.agent_name)
+            room_id, _ = existing
+            await self._room_service.add_agents_to_room(
+                room_id, agent_names=[join.agent_name], added_by_kind="system"
+            )
+            return
+
+        await self._create_room_for_channel(
+            channel_id=join.channel_id,
+            channel_type=join.channel_type,
+            agent_name=join.agent_name,
+            channel_name=join.channel_name,
+            added_by_external_user_id=join.added_by_external_user_id,
+        )
+
+    async def _handle_app_joined_channel(self, join: InboundAppJoin) -> None:
+        """The bridge app itself was added to a channel. Auto-create the room
+        immediately so the channel is bridged from the moment of invite — even
+        if no agent can be associated (see _create_room_for_channel)."""
+        lock = self._channel_locks.setdefault(join.channel_id, asyncio.Lock())
+        async with lock:
+            if self._channel_to_room.get(join.channel_id) is not None:
+                logger.debug(
+                    "App joined channel %s but room already exists", join.channel_id
+                )
+                # Added back to a channel it had left: whoever came and went
+                # meanwhile was not seen.
+                self._sync_members_soon([join.channel_id])
+                return
+            await self._create_room_for_channel(
+                channel_id=join.channel_id,
+                channel_type=join.channel_type,
+                channel_name=join.channel_name,
+                added_by_external_user_id=join.added_by_external_user_id,
+                app_joined=True,
+            )
+
+    async def _handle_channel_migrated(self, old_id: str, new_id: str) -> None:
+        """The platform reissued a channel's id: move the room onto the new one.
+
+        Only the id changes — it is the same conversation, with the same people
+        and the same history — so the room follows it rather than a second room
+        being created beside it. Without this the room stays bound to an id
+        nothing arrives from again, while sends keep working because the
+        platform forwards them: the bridge looks alive and is deaf.
+        """
+        lock = self._channel_locks.setdefault(old_id, asyncio.Lock())
+        async with lock:
+            # Reached from the adapter's own task rather than through
+            # `_traced`, so nothing is bound: this is one unit of work for one
+            # bridge, and it binds that bridge's tenant to find its room.
+            async with tenant_session(
+                self._session_factory, self._bridge_tenant_id
+            ) as session:
+                room = await self._room_store.get_by_external_channel(
+                    session, self._bridge_id, old_id
+                )
+                if room is None:
+                    logger.info(
+                        "Channel %s migrated to %s but no room is bound to it",
+                        old_id,
+                        new_id,
+                    )
+                    return
+                occupant = await self._room_store.get_by_external_channel(
+                    session, self._bridge_id, new_id
+                )
+                if occupant is not None:
+                    # The unique index would reject the update anyway. Report it
+                    # rather than leaving both rooms looking correct: one of them
+                    # is bound to an id that is now dead.
+                    logger.error(
+                        "Channel %s migrated to %s, but room %s is already bound "
+                        "to %s. Room %s is left on the old id and will not "
+                        "receive anything from the chat",
+                        old_id,
+                        new_id,
+                        occupant.id,
+                        new_id,
+                        room.id,
+                    )
+                    return
+            async with tenant_session(self._session_factory, room.tenant_id) as session:
+                await self._room_store.update_external_channel(session, room.id, new_id)
+                await session.commit()
+
+            self._channel_to_room.pop(old_id, None)
+            self.add_room_mapping(
+                room.id, room.transport_room_id, new_id, room.tenant_id
+            )
+            logger.warning(
+                "Re-pointed room %s from channel %s to %s after the platform "
+                "reissued the id",
+                room.id,
+                old_id,
+                new_id,
+            )
+
+        await self._adapter.admin_message(
+            new_id,
+            "This chat has been given a new id by the platform. Its Switch room "
+            "has been moved onto it, so messages here reach the agents again.",
+        )
+
+    # ── Taken back on the platform ───────────────────────────────────────────
+
+    async def _handle_message_deleted(self, event: InboundMessageDeleted) -> None:
+        """A post was deleted on the platform: delete the room's copy of it.
+
+        Only a post a person wrote there (`PlatformDeletions.find_post`); one
+        the bridge posted for a message written in Switch is left alone, and so
+        is a post the bridge never relayed."""
+        room_ids = self._channel_to_room.get(event.channel_id)
+        if room_ids is None:
+            return
+        room_id = room_ids[0]
+        async with (
+            tenant_session(
+                self._session_factory, await self._room_tenant(room_id)
+            ) as session,
+            session.begin(),
+        ):
+            message = await self._platform_deletions.find_post(
+                session,
+                bridge_id=self._bridge_id,
+                room_id=room_id,
+                external_post_id=event.message_ref,
+            )
+            if message is None:
+                logger.debug(
+                    "[BRIDGE-IN] %s deleted in channel %s carries no message "
+                    "written there; nothing to delete",
+                    event.message_ref,
+                    event.channel_id,
+                )
+                return
+            deleted = await self._platform_deletions.delete_post(session, message)
+        logger.info(
+            "[BRIDGE-IN] %s was deleted in channel %s: deleted %d message(s) "
+            "from room %s",
+            event.message_ref,
+            event.channel_id,
+            len(deleted.event_ids),
+            room_id,
+        )
+
+    async def _handle_message_edited(self, event: InboundMessageEdited) -> None:
+        """A post was edited on the platform: the room's copy says the new words
+        instead of the old, in place, and nobody is handed it again. An edit
+        does not address anyone afresh.
+
+        The new words pass Switch Trust as a new message would. Words it
+        refuses are not kept, and nor are the old ones, which the author has
+        withdrawn: the message is deleted.
+
+        A post that carries no message a person wrote there (the bridge's own
+        posts among them) is looked up first, so its edits never reach Switch
+        Trust: they are not a person's words."""
+        room_ids = self._channel_to_room.get(event.channel_id)
+        if room_ids is None:
+            return
+        room_id = room_ids[0]
+        tenant_id = await self._room_tenant(room_id)
+        async with tenant_session(self._session_factory, tenant_id) as session:
+            written_there = await self._platform_deletions.find_post(
+                session,
+                bridge_id=self._bridge_id,
+                room_id=room_id,
+                external_post_id=event.message_ref,
+            )
+        if written_there is None:
+            logger.debug(
+                "[BRIDGE-IN] %s edited in channel %s carries no message "
+                "written there; nothing to change",
+                event.message_ref,
+                event.channel_id,
+            )
+            return
+        content = self._adapter.translate_inbound(event.content)
+        check = await check_message(
+            self._trust_client,
+            self._session_factory,
+            tenant_id=tenant_id,
+            role="user",
+            content=content,
+            room_id=room_id,
+        )
+        refused = check.blocked or (
+            check.outcome == "redacted" and check.redacted_content is None
+        )
+        if check.redacted_content is not None:
+            content = check.redacted_content
+        annotation = trust_annotation(check)
+        if annotation is not None:
+            content = f"{content}\n\n{annotation}"
+        async with (
+            tenant_session(self._session_factory, tenant_id) as session,
+            session.begin(),
+        ):
+            message = await self._platform_deletions.find_post(
+                session,
+                bridge_id=self._bridge_id,
+                room_id=room_id,
+                external_post_id=event.message_ref,
+            )
+            if message is None:
+                logger.debug(
+                    "[BRIDGE-IN] %s edited in channel %s was deleted while its "
+                    "new text was checked; nothing to change",
+                    event.message_ref,
+                    event.channel_id,
+                )
+                return
+            if refused:
+                await self._platform_deletions.delete_post(session, message)
+            else:
+                await self._platform_deletions.replace_text(
+                    session, message, content, edited_at_ms=int(time.time() * 1000)
+                )
+        if refused:
+            logger.warning(
+                "[BRIDGE-IN] %s was edited in channel %s and Switch Trust refused "
+                "the new text (outcome=%s, policy=%s): its message is deleted "
+                "from room %s",
+                event.message_ref,
+                event.channel_id,
+                check.outcome,
+                check.policy_id,
+                room_id,
+            )
+            return
+        logger.info(
+            "[BRIDGE-IN] %s was edited in channel %s: its message in room %s "
+            "now says the new text",
+            event.message_ref,
+            event.channel_id,
+            room_id,
+        )
+
+    async def _handle_channel_removed(self, event: InboundChannelRemoved) -> None:
+        """A channel was deleted or archived on the platform: its room is
+        unlinked from it, and kept as a room of Switch alone.
+
+        A deleted channel takes every message of its room with it, whoever
+        wrote them: the room was the channel's copy, and a room has one
+        channel. An archived one takes none, since the platform can bring it
+        back: only the link goes, as when someone unlinks the room by hand,
+        and linking it again later relays from then on."""
+        lock = self._channel_locks.setdefault(event.channel_id, asyncio.Lock())
+        async with lock:
+            room_ids = self._channel_to_room.get(event.channel_id)
+            if room_ids is None:
+                return
+            room_id = room_ids[0]
+            tenant_id = await self._room_tenant(room_id)
+            deleted = 0
+            if event.deleted:
+                deleted = await self._platform_deletions.delete_room_messages(
+                    self._session_factory, tenant_id, room_id
+                )
+            await self._room_service.unlink_bridge_from_room(room_id)
+        self._room_service.room_changed(tenant_id, room_id)
+        logger.warning(
+            "Channel %s was %s on %s: room %s is no longer linked to it%s",
+            event.channel_id,
+            "deleted" if event.deleted else "archived",
+            self._adapter.platform_name,
+            room_id,
+            f", and its {deleted} message(s) were deleted" if event.deleted else "",
+        )
+
+    # ── Auto-room creation ────────────────────────────────────────────────────
+
+    async def _adopt_existing_room(self, channel_id: str) -> tuple[str, str] | None:
+        """If a room already exists in the DB for this channel on this bridge,
+        register it in the in-memory map and return its (room_id,
+        transport_room_id). Returns None if no such room exists. Idempotent."""
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            room = await self._room_store.get_by_external_channel(
+                session, self._bridge_id, channel_id
+            )
+        if room is None:
+            return None
+        self.add_room_mapping(
+            room.id, room.transport_room_id, channel_id, room.tenant_id
+        )
+        logger.debug("Adopted existing room %s for channel %s", room.id, channel_id)
+        return (room.id, room.transport_room_id)
+
+    async def _create_room_for_channel(
+        self,
+        *,
+        channel_id: str,
+        channel_type: ChannelType,
+        agent_name: str | None = None,
+        sender_name: str | None = None,
+        channel_name: str | None = None,
+        added_by_external_user_id: str | None = None,
+        inviting_an_agent: bool = False,
+        app_joined: bool = False,
+    ) -> tuple[str, str] | None:
+        # Callers hold the per-channel lock. Guard against provisioning a
+        # duplicate room for a channel that is already (or is being) bridged:
+        #  1. Switch is itself provisioning this channel right now — the mapping
+        #     is on its way; do not race it with a second room.
+        #  2. A room already exists for this channel in the DB (committed by a
+        #     concurrent create_room, or present since a prior run but not yet
+        #     loaded into the in-memory map). Adopt it instead of creating.
+        if channel_id in self._provisioning_channels:
+            logger.debug(
+                "Skipping auto-room-creation for channel %s: Switch is provisioning it",
+                channel_id,
+            )
+            return self._channel_to_room.get(channel_id)
+
+        existing = await self._adopt_existing_room(channel_id)
+        if existing is not None:
+            return existing
+
+        agent_ids = await self._resolve_agents_for_channel(channel_id, channel_type)
+        owner_id = await self._owner_from_platform_account(
+            added_by_external_user_id, channel_id
+        )
+
+        bridge_name = self._bridge_display_name
+        if channel_type == "direct":
+            parts = [p for p in (sender_name, agent_name) if p]
+            label = " / ".join(parts) if parts else channel_id[:16]
+            name = f"{bridge_name}: {label}"
+            description = f"{bridge_name} DM — {label}"
+        else:
+            channel_label = channel_name or channel_id[:16]
+            name = f"{bridge_name}: {channel_label}"
+            description = f"Auto-bridged from {bridge_name} channel {channel_label}"
+
+        config = RoomCreateConfig(
+            name=name,
+            description=description,
+            agent_ids=agent_ids,
+            channel_type=channel_type,
+            bridge_id=self._bridge_id,
+            external_channel_id=channel_id,
+            # Adopted from a channel that appeared on the platform, not asked
+            # for by anyone in Switch.
+            created_by_kind="system",
+            # Whoever added Switch to the channel owns its room, when the
+            # platform says who and they have linked their account; otherwise
+            # nobody does, and only workspace admins change it.
+            owner_id=owner_id,
+            named_after_channel=(
+                channel_name if channel_type != "direct" and channel_name else None
+            ),
+        )
+
+        try:
+            result = await self._room_service.create_room(config)
+        except (IntegrityError, ChannelInUse):
+            # Backstop: the (bridge_id, external_channel_id) unique index
+            # rejected a concurrent duplicate (room creation reports that as
+            # `ChannelInUse`). Adopt the room that won the race.
+            logger.warning(
+                "Duplicate room creation for channel %s rejected by unique "
+                "constraint; adopting existing room",
+                channel_id,
+            )
+            adopted = await self._adopt_existing_room(channel_id)
+            if adopted is None:
+                logger.error(
+                    "Unique constraint rejected room for channel %s but no "
+                    "existing room found to adopt",
+                    channel_id,
+                )
+            return adopted
+        except Exception:
+            logger.exception("Failed to auto-create room for channel %s", channel_id)
+            return None
+        room = result.room
+
+        self.add_room_mapping(
+            room.id, room.transport_room_id, channel_id, room.tenant_id
+        )
+        logger.info(
+            "Auto-created %s room %s for %s channel %s",
+            channel_type,
+            room.transport_room_id,
+            bridge_name,
+            channel_id,
+        )
+
+        # Not when the room is being made by an invite: the agent is a moment
+        # away, and "no agents in it yet" would be the first thing said there.
+        if not agent_ids and not inviting_an_agent:
+            # create_room invited the bridge client before returning, so posting
+            # now cannot predate its join. admin_message goes straight to the
+            # channel via the platform API (not through the room), so it surfaces
+            # regardless — but the ordering keeps the room consistent.
+            logger.warning(
+                "Auto-created room %s for channel %s has no agents", room.id, channel_id
+            )
+            if app_joined:
+                # The app is often added by a link that invites an agent in the
+                # same breath (Telegram's startgroup), and the join arrives
+                # first: wait, and say nothing if the agent has come.
+                self._no_agents_notice_soon(room.id, channel_id)
+            else:
+                await self._post_no_agents_notice(channel_id)
+
+        # Whoever is already in the channel is in the room from the start,
+        # not only once they speak.
+        self._sync_members_soon([channel_id])
+        return (room.id, room.transport_room_id)
+
+    async def _post_no_agents_notice(self, channel_id: str) -> None:
+        await self._adapter.admin_message(
+            channel_id,
+            _no_agents_notice(
+                self._adapter.slash_invite_hint(),
+                replies_and_commands_only=await self._adapter.sees_only_replies_and_commands(
+                    channel_id
+                ),
+            ),
+            message_type=AdminMessageType.NO_AGENTS,
+        )
+
+    def _no_agents_notice_soon(self, room_id: str, channel_id: str) -> None:
+        """Post the no-agents notice after a grace, unless an agent came.
+
+        Kept with the member syncs so `stop` cancels it the same way."""
+        task = asyncio.create_task(self._run_no_agents_notice(room_id, channel_id))
+        self._member_sync_tasks.add(task)
+        task.add_done_callback(self._member_sync_tasks.discard)
+
+    async def _run_no_agents_notice(self, room_id: str, channel_id: str) -> None:
+        with no_tenant():
+            try:
+                await asyncio.sleep(NO_AGENTS_NOTICE_GRACE_SECONDS)
+                async with tenant_session(
+                    self._session_factory, self._bridge_tenant_id
+                ) as session:
+                    if await self._room_store.get_agent_ids(session, room_id):
+                        return
+                await self._post_no_agents_notice(channel_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Could not post the no-agents notice in channel %s", channel_id
+                )
+
+    async def _resolve_agents_for_channel(
+        self, channel_id: str, channel_type: ChannelType
+    ) -> list[str]:
+        agent_names = await self._adapter.get_channel_agent_names(channel_id)
+
+        async with self._session_factory() as session:
+            if agent_names:
+                agents = await self._agent_store.get_all(session)
+                agent_by_name = {a.name: a.id for a in agents}
+                return [agent_by_name[n] for n in agent_names if n in agent_by_name]
+
+            agents = await self._agent_store.get_all(session)
+            if channel_type == "lobby":
+                return [a.id for a in agents]
+            return []
+
+    async def resolve_external_user_id_map(
+        self, user_names: list[str]
+    ) -> dict[str, str]:
+        """Map each requested username to its external user id on this bridge.
+
+        Only resolvable names appear in the returned dict; names with no
+        matching external user on this bridge are omitted (and logged), so the
+        caller can diff against the input to learn which ones failed.
+
+        When the DB lookup misses, falls back to an exact match in the
+        platform directory, so a person who has never messaged through Switch
+        still resolves. A hit is persisted (an ``ExternalUser`` row and its
+        human actor), so room membership, addressing and export all see the same
+        person this resolution found.
+        """
+        async with self._session_factory() as session:
+            users = await self._external_user_store.get_by_bridge(
+                session, self._bridge_id
+            )
+        name_to_ext_id = {u.external_username: u.external_user_id for u in users}
+        resolved: dict[str, str] = {}
+        for name in user_names:
+            ext_id = name_to_ext_id.get(name)
+            if ext_id:
+                resolved[name] = ext_id
+            else:
+                # Exact match on username or email only: a fuzzy directory
+                # hit is a real person, and being wrong invites a stranger
+                # into a private channel.
+                try:
+                    results = await self.adapter.search_directory_users(name)
+                    match = next(
+                        (
+                            r
+                            for r in results
+                            if r.username == name
+                            or (r.email is not None and r.email.lower() == name.lower())
+                        ),
+                        None,
+                    )
+                    if match:
+                        ext = await self.ensure_external_user(
+                            external_user_id=match.external_user_id,
+                            external_username=match.username,
+                        )
+                        resolved[name] = ext.external_user_id
+                        continue
+                except (NotImplementedError, RuntimeError):
+                    pass
+                logger.warning(
+                    "No external user found for username '%s' on bridge %s",
+                    name,
+                    self._bridge_id,
+                )
+        return resolved
+
+    async def resolve_external_user_ids(self, user_names: list[str]) -> list[str]:
+        resolved = await self.resolve_external_user_id_map(user_names)
+        return list(resolved.values())
+
+    async def ensure_users_in_room(
+        self,
+        room_id: str,
+        transport_room_id: str,
+        user_names: list[str],
+    ) -> None:
+        """For each resolvable name in `user_names`, ensure a running human actor
+        client exists and is joined to the room.
+
+        Resolution goes through `resolve_external_user_id_map`, the same
+        answer the channel-invite path uses, so a person the platform
+        directory can find is added here too. Unresolvable names are skipped
+        (the resolver logs them); the on_user_joined callback or the inbound
+        message path picks them up later."""
+        resolved = await self.resolve_external_user_id_map(user_names)
+        await self.ensure_external_users_in_room(
+            room_id, transport_room_id, list(resolved.values())
+        )
+
+    async def ensure_external_users_in_room(
+        self,
+        room_id: str,
+        transport_room_id: str,
+        external_user_ids: list[str],
+    ) -> None:
+        """`ensure_users_in_room` for accounts already known by id, as for a
+        linked identity: no name is resolved, since two accounts can share one."""
+        for ext_id in external_user_ids:
+            async with self._session_factory() as session:
+                ext_user = await self._external_user_store.get_by_external_id(
+                    session, self._bridge_id, ext_id
+                )
+            if ext_user is None:
+                logger.error(
+                    "External user %s resolved on bridge %s but has no record",
+                    ext_id,
+                    self._bridge_id,
+                )
+                continue
+            await self._ensure_human_in_room(
+                external_user_id=ext_user.external_user_id,
+                external_username=ext_user.external_username,
+                room_id=room_id,
+                transport_room_id=transport_room_id,
+            )
+
+    async def _ensure_human_in_room(
+        self,
+        *,
+        external_user_id: str,
+        external_username: str,
+        room_id: str,
+        transport_room_id: str,
+        quiet: bool = False,
+    ) -> Actor[ClientConfig] | None:
+        """Get-or-create the human actor for this external user and ensure it has
+        actually joined the room. Returns the running human actor, or None if it
+        couldn't be brought up or didn't join in time. Idempotent. `quiet`
+        writes the arrival to history without waking any agent for it."""
+        client_id = self._human_actors.get(external_user_id)
+        if client_id is None:
+            client_id = await self._create_human_actor(
+                external_user_id, external_username
+            )
+        human_actor = self._client_lifecycle.get(client_id)
+        if human_actor is None:
+            logger.error(
+                "Human actor %s not running for external user %s",
+                client_id,
+                external_user_id,
+            )
+            return None
+        await human_actor.wait_ready()
+        try:
+            if quiet:
+                await self._room_service.ensure_client_in_room(
+                    room_id, client_id, quiet=True
+                )
+            else:
+                await self._room_service.ensure_client_in_room(room_id, client_id)
+        except Exception:
+            logger.exception(
+                "Failed to add human actor %s to room %s", client_id, room_id
+            )
+            return None
+
+        # A human actor runs no consumer, so nothing of its own accepts the
+        # invitation: provisioning records the membership itself. A message
+        # written before that row lands predates the join and is filtered by
+        # the room's readers, so the message that triggered the provisioning
+        # would be lost. Block until the membership is observed.
+        if not await human_actor.wait_joined(transport_room_id, HUMAN_JOIN_TIMEOUT):
+            logger.error(
+                "Human actor %s (external user %s) did not join room %s within %ss — "
+                "cannot relay its message",
+                human_actor.transport_user_id,
+                external_user_id,
+                transport_room_id,
+                HUMAN_JOIN_TIMEOUT,
+            )
+            return None
+        return human_actor
+
+    async def _handle_inbound_interaction(
+        self, interaction: InboundInteraction
+    ) -> None:
+        """Someone operated a control on a message this bridge posted."""
+        if interaction.action_id == INTERRUPT_ACTION:
+            await self._handle_stop_press(interaction)
+            return
+        if is_prompt_token(interaction.value):
+            await answer_prompt(
+                interaction,
+                adapter=self._adapter,
+                session_factory=self._session_factory,
+                tenant_id=self._bridge_tenant_id,
+                external_user_store=self._external_user_store,
+                user_store=self._user_store,
+                bridge_id=self._bridge_id,
+            )
+            return
+        if interaction.action_id.startswith(UI_ACTION_PREFIX):
+            await self._handle_card_press(interaction)
+            return
+        if self._approval_answers is None:
+            return
+        answered = await self._approval_answers.for_press(interaction)
+        if isinstance(answered, Refused):
+            await self._tell_refused(
+                interaction, answered, thread_ref=interaction.thread_ref
+            )
+
+    async def _handle_stop_press(self, interaction: InboundInteraction) -> None:
+        """Someone pressed Stop on the message showing a turn.
+
+        Two things are taken from the press: which message it was on, and who
+        the platform says pressed it. The session and room come from the turn
+        behind that message; the turn to stop is the one the control named
+        when it was drawn, and a press naming a turn that is no longer running
+        is refused rather than stopping whatever runs now. The press is then
+        judged like the room's own `!interrupt`, by the agent's addressing
+        policy, and relayed to the session over its agent's stream.
+        """
+        publisher = self._activity_publisher
+        if publisher is None or interaction.message_ref is None:
+            return
+
+        async def tell(text: str) -> None:
+            await self._adapter.tell_actor(
+                interaction.channel_id,
+                interaction.sender_id,
+                interaction.sender_name,
+                interaction.thread_ref,
+                text,
+            )
+
+        target = await publisher.stop_target(
+            interaction.channel_id, interaction.message_ref
+        )
+        if target is None:
+            logger.warning(
+                "Ignoring a stop press in %s on bridge %s: message %s shows no "
+                "turn this bridge can still reach.",
+                interaction.channel_id,
+                self._bridge_id,
+                interaction.message_ref,
+            )
+            await tell(
+                "That message is no longer connected to a live session, so "
+                "there is nothing here to stop."
+            )
+            return
+        actor_id = await self._identify_actor(interaction)
+        if actor_id is None:
+            logger.warning(
+                "Ignoring a stop press on session %s: no Switch identity for %s "
+                "on bridge %s.",
+                target.session_id,
+                interaction.sender_id,
+                self._bridge_id,
+            )
+            await tell(
+                "Switch does not know who this account belongs to, and "
+                "stopping an agent is only ever recorded against someone it "
+                "can name."
+            )
+            return
+        if (
+            target.running_turn_id is None
+            or target.running_turn_id != interaction.value
+        ):
+            await tell(
+                "The agent was not stopped (TURN_NOT_RUNNING): the turn that "
+                "control was drawn for is no longer running."
+            )
+            return
+        try:
+            await self._session_activity_service.authorize_room_control(
+                target.agent_id,
+                target.room_id,
+                PlatformPerson(actor_id),
+                doing="stop it",
+            )
+        except SessionError as error:
+            await tell(f"The agent was not stopped ({error.code}): {error}")
+            return
+        frame = stop_control_frame(
+            agent_id=target.agent_id,
+            session_id=target.session_id,
+            room_id=target.room_id,
+            actor_id=actor_id,
+            message_ref=interaction.message_ref,
+            turn_id=interaction.value,
+            thread_id=target.thread_id,
+            surface=self._bridge_type,
+        )
+        if not self._connections.relay_session_command(target.agent_id, frame):
+            await tell(
+                "The agent was not stopped: its controller is not connected to Switch."
+            )
+            return
+        await tell(
+            "Switch has asked the agent to stop its current work. The activity "
+            "message will say when it has."
+        )
+
+    async def _handle_card_press(self, interaction: InboundInteraction) -> None:
+        """Someone pressed a button on an agent's card (`ui_spec`).
+
+        Only which message it was on and who the platform says pressed it are
+        taken from the press. The room, the agent and the thread come from the
+        room message the bridge posted as that message, and the button has to
+        be one that message's card drew. The press then goes to the room as the
+        presser's message to the agent, in the card's thread, through the path
+        a typed message takes, so it gets the same identity and Switch Trust
+        checks, once the presser is shown to be someone who may address the
+        author (the check a stop press takes). It addresses the card's author and no one else: what the
+        button says is made inert, and goes structured under `UI_PRESS_KEY`
+        unless Switch Trust changed or flagged it.
+        A card takes one answer, recorded on the bridge's mapping of the
+        card's post before the press is delivered; any later press is refused.
+        """
+
+        async def tell(text: str) -> None:
+            await self._adapter.tell_actor(
+                interaction.channel_id,
+                interaction.sender_id,
+                interaction.sender_name,
+                interaction.thread_ref,
+                text,
+            )
+
+        room_ids = self._channel_to_room.get(interaction.channel_id)
+        card_ref = interaction.message_ref
+        card_event_id = (
+            await self._event_for_external_post(card_ref)
+            if card_ref is not None
+            else None
+        )
+        if room_ids is None or card_ref is None or card_event_id is None:
+            logger.warning(
+                "Ignoring a card press in %s on bridge %s: message %s maps to no "
+                "room message",
+                interaction.channel_id,
+                self._bridge_id,
+                interaction.message_ref,
+            )
+            await tell(
+                "This card is no longer connected to a Switch room, so your "
+                "answer was not sent."
+            )
+            return
+        room_id, transport_room_id = room_ids
+        human_actor = await self._ensure_human_in_room(
+            external_user_id=interaction.sender_id,
+            external_username=interaction.sender_name,
+            room_id=room_id,
+            transport_room_id=transport_room_id,
+        )
+        if human_actor is None or human_actor.transport is None:
+            logger.warning(
+                "Ignoring a card press on %s: no Switch identity for %s on bridge %s",
+                card_event_id,
+                interaction.sender_id,
+                self._bridge_id,
+            )
+            await tell(
+                "Switch couldn't identify your account, so your answer was not sent."
+            )
+            return
+        card = await human_actor.transport.get_event(transport_room_id, card_event_id)
+        spec: UISpec | None = None
+        button: ButtonProps | None = None
+        author: Agent | None = None
+        if card is not None and card.sender_name:
+            try:
+                spec = parse_ui_spec(card.content.get(UI_CONTENT_KEY))
+            except UISpecError:
+                spec = None
+            if spec is not None:
+                async with self._session_factory() as session:
+                    author = await self._agent_store.get_by_name(
+                        session, card.sender_name
+                    )
+            if spec is not None and author is not None:
+                button = pressed_button(spec, interaction.action_id, interaction.value)
+        if card is None or spec is None or author is None or button is None:
+            logger.warning(
+                "Ignoring a card press on %s: %s/%s is not a button an agent's "
+                "card drew there",
+                card_event_id,
+                interaction.action_id,
+                interaction.value,
+            )
+            await tell(
+                "That button isn't on an agent's card in this room, so your "
+                "answer was not sent."
+            )
+            return
+        agent_name = _inert(author.display_name or author.name)
+        try:
+            await self._session_activity_service.authorize_room_control(
+                author.id,
+                room_id,
+                PlatformPerson(human_actor.transport_user_id),
+                doing="answer its card",
+            )
+        except SessionError as error:
+            logger.warning(
+                "Refused a card press on %s from %s: %s",
+                card_event_id,
+                interaction.sender_id,
+                error,
+            )
+            await tell(
+                f"You can't answer this card: you're not allowed to address {agent_name}."
+                if error.code == "NOT_AUTHORIZED"
+                else f"You can't answer this card: {agent_name} is not available."
+            )
+            return
+        channel_type = await self._adapter.get_channel_type(interaction.channel_id)
+        root_id = await self._external_post_for_event(
+            card.thread_root_event_id or card_event_id
+        )
+        async with self._session_factory() as session:
+            answered = await self._bridge_message_map_store.answer_card(
+                session,
+                bridge_id=self._bridge_id,
+                external_post_id=card_ref,
+                answer={
+                    "by": answerer_name(interaction.sender_display_name),
+                    "label": button.label,
+                },
+            )
+            await session.commit()
+        if answered is not None:
+            await tell(
+                f"This card was already answered by {_inert(str(answered['by']))} "
+                f"({_inert(str(answered['label']))})."
+            )
+            return
+        details = f"action: {button.id}" + (
+            f", value: {button.value}" if button.value else ""
+        )
+
+        async def release() -> None:
+            async with self._session_factory() as session:
+                await self._bridge_message_map_store.clear_card_answer(
+                    session, bridge_id=self._bridge_id, external_post_id=card_ref
+                )
+                await session.commit()
+
+        # A failure before the send releases the claim; once the send may have
+        # happened the card stays answered, however the relay ends.
+        sending: list[bool] = []
+        held = _PRESS_SENDING.set(sending)
+        try:
+            delivered = await self._handle_inbound_message(
+                InboundMessage(
+                    channel_id=interaction.channel_id,
+                    channel_type=channel_type,
+                    sender_id=interaction.sender_id,
+                    sender_name=interaction.sender_name,
+                    content=(
+                        f"@{card.sender_name} Clicked “{_inert(button.label)}” "
+                        f"({_inert(details)})"
+                    ),
+                    # Its own post, never the card's, and the same on a retry so the
+                    # room writes it once (`_post_source`).
+                    message_ref=(
+                        f"{card_event_id}#press:{button.id}:{interaction.sender_id}"
+                    ),
+                    root_id=root_id,
+                    extra_content={
+                        UI_PRESS_KEY: {
+                            "action": button.id,
+                            "value": button.value,
+                            "label": button.label,
+                            "card_event_id": card_event_id,
+                        }
+                    },
+                )
+            )
+        except (Exception, asyncio.CancelledError):
+            if not sending:
+                await asyncio.shield(release())
+            raise
+        finally:
+            _PRESS_SENDING.reset(held)
+        if delivered is None:
+            await release()
+            await tell(f"Your answer could not be delivered to {agent_name}.")
+            return
+        await self._adapter.settle_card_press(
+            interaction.model_copy(
+                update={
+                    "sender_display_name": answerer_name(
+                        interaction.sender_display_name
+                    )
+                }
+            ),
+            button.label,
+            author=card.sender_name,
+            spec=spec,
+            body=card.content["body"],
+        )
+
+    async def _handle_text_answer(self, msg: InboundMessage) -> bool:
+        """An answer to an approval card, typed rather than pressed, and
+        whether the message was one, taken or refused.
+
+        Runs alongside the relay rather than instead of it: an answer is also
+        something the person said in the channel, and the room sees it either
+        way.
+        """
+        if self._approval_answers is None:
+            return False
+        answered = await self._approval_answers.for_text(msg)
+        if isinstance(answered, Refused):
+            await self._tell_refused(msg, answered, thread_ref=answered.card_ref)
+        elif answered is None:
+            await self._tell_if_waiting(msg)
+        return answered is not None
+
+    async def _tell_if_waiting(self, msg: InboundMessage) -> None:
+        """Tell the sender, once, that an open card is holding the agent up.
+
+        A courtesy, so it never stands between the message and the room: a
+        failure here is logged and the relay carries on.
+        """
+        assert self._approval_answers is not None
+        try:
+            waiting = await self._approval_answers.waiting_notice(msg)
+            if waiting is not None:
+                await self._adapter.tell_actor(
+                    msg.channel_id,
+                    msg.sender_id,
+                    msg.sender_name,
+                    waiting.card_ref,
+                    waiting.text,
+                )
+        except Exception:
+            logger.exception(
+                "Could not tell %s in %s that a card is waiting",
+                msg.sender_name,
+                msg.channel_id,
+            )
+
+    async def _tell_refused(
+        self, actor: InboundActor, refused: Refused, thread_ref: str | None
+    ) -> None:
+        """Tell whoever answered that it did not land.
+
+        The refusal is already in the log by the time this runs; this is the
+        half of it the person can see. How privately depends on the platform,
+        and a platform that cannot say it at all logs and returns, so this is
+        best effort by design and never the thing that decides an answer.
+        """
+        await self._adapter.tell_actor(
+            actor.channel_id,
+            actor.sender_id,
+            actor.sender_name,
+            thread_ref,
+            refused.told(),
+        )
+
+    async def _identify_actor(self, actor: InboundActor) -> str | None:
+        """The Switch identity behind the platform account that acted.
+
+        None where the channel maps to no room, or the human actor cannot be brought
+        into it. Both are refusals: an answer carries who gave it, and there is
+        no default actor to fall back on.
+        """
+        room_ids = self._channel_to_room.get(actor.channel_id)
+        if room_ids is None:
+            logger.warning(
+                "Ignoring an answer in %s: the channel maps to no room",
+                actor.channel_id,
+            )
+            return None
+        room_id, transport_room_id = room_ids
+        human_actor = await self._ensure_human_in_room(
+            external_user_id=actor.sender_id,
+            external_username=actor.sender_name,
+            room_id=room_id,
+            transport_room_id=transport_room_id,
+        )
+        return human_actor.transport_user_id if human_actor is not None else None
+
+    async def _handle_user_joined_channel(self, join: InboundUserJoin) -> None:
+        """Called by the adapter when an external user joins a bridged
+        channel (e.g. someone adds louisa to a Mattermost channel via the
+        Mattermost UI). Auto-creates the Switch room if the channel isn't
+        mapped yet (same as the lazy inbound-message path), then ensures
+        the human actor exists and is joined to the room."""
+        if await self._is_registered_agent(join.external_username):
+            # The account that joined is actually a bridged Switch agent (its
+            # bot account), not an external user. Route it through the agent-join
+            # path so it maps to a single agent participant instead of spawning a
+            # duplicate "user" identity.
+            await self._handle_agent_joined_channel(
+                InboundAgentJoin(
+                    channel_id=join.channel_id,
+                    channel_type=join.channel_type,
+                    agent_name=join.external_username,
+                    channel_name=join.channel_name,
+                )
+            )
+            return
+        room_ids = self._channel_to_room.get(join.channel_id)
+        if room_ids is None:
+            lock = self._channel_locks.setdefault(join.channel_id, asyncio.Lock())
+            async with lock:
+                room_ids = self._channel_to_room.get(join.channel_id)
+                if room_ids is None:
+                    room_ids = await self._create_room_for_channel(
+                        channel_id=join.channel_id,
+                        channel_type=join.channel_type,
+                        sender_name=join.external_username,
+                        channel_name=join.channel_name,
+                    )
+            if room_ids is None:
+                return
+        room_id, transport_room_id = room_ids
+        await self._ensure_human_in_room(
+            external_user_id=join.external_user_id,
+            external_username=join.external_username,
+            room_id=room_id,
+            transport_room_id=transport_room_id,
+            quiet=join.quiet,
+        )
+
+    #: How long a removal Switch asked for waits for the platform's report of
+    #: it before the report is taken as someone leaving on their own.
+    EXPECTED_REMOVAL_SECONDS = 120.0
+
+    def expect_removals(
+        self,
+        channel_id: str,
+        external_user_ids: Collection[str],
+        removed_by: str | None,
+    ) -> None:
+        """Note that Switch is about to remove these people from the channel
+        at `removed_by`'s request, so the leave the platform reports names
+        them rather than reading as the person leaving."""
+        now = time.monotonic()
+        for external_user_id in external_user_ids:
+            self._expected_removals[(channel_id, external_user_id)] = (removed_by, now)
+
+    def forget_expected_removals(
+        self, channel_id: str, external_user_ids: Collection[str]
+    ) -> None:
+        """Drop expectations for removals the platform refused."""
+        for external_user_id in external_user_ids:
+            self._expected_removals.pop((channel_id, external_user_id), None)
+
+    def _expected_remover(
+        self, channel_id: str, external_user_id: str
+    ) -> tuple[bool, str | None]:
+        """Whether Switch asked for this removal recently, and who asked."""
+        cutoff = time.monotonic() - self.EXPECTED_REMOVAL_SECONDS
+        for key, (_, at) in list(self._expected_removals.items()):
+            if at < cutoff:
+                del self._expected_removals[key]
+        found = self._expected_removals.pop((channel_id, external_user_id), None)
+        return (found is not None, found[0] if found else None)
+
+    async def _handle_user_left_channel(self, leave: InboundUserLeave) -> None:
+        """Called by the adapter when a person leaves a bridged channel or is
+        taken out of it on the platform. They are taken out of the channel's
+        room, which stops their delivery and ends what being in the room let
+        them do.
+
+        Someone Switch never put in the room, or a channel with no room, is
+        nothing to undo. Nor is the platform asked to remove them: it just
+        said they are gone.
+        """
+        room_ids = self._channel_to_room.get(leave.channel_id)
+        if room_ids is None:
+            return
+        room_id, _ = room_ids
+        if leave.external_user_id not in self._human_actors:
+            return
+        asked, remover = self._expected_remover(
+            leave.channel_id, leave.external_user_id
+        )
+        await self._room_service.remove_people_from_room(
+            room_id,
+            [leave.external_user_id],
+            removed_by=remover if asked else leave.removed_by_name,
+            removed_by_kind="user" if asked else "platform",
+        )
+
+    # ── Human actor lifecycle ─────────────────────────────────────────────────────
+
+    async def _repair_placeholder_username(
+        self, external_user_id: str, resolved_username: str
+    ) -> None:
+        """Replace a stored name that is really a platform id, now we have one.
+
+        Switch files someone under the name it first saw, and a platform that
+        supplied none left its own id there — which then reads as that person's
+        name in the room title, on their client and in every agent
+        reply that addresses them. Repairing on the way past needs no migration
+        for the rows already written.
+
+        Runs on every inbound message on every bridge, so the common path — a
+        stored name that is fine — must not cost a query. Once someone's stored
+        name is known not to be a placeholder it cannot become one again (the
+        repair below is one-way), so that answer is remembered and the lookup
+        happens once per person rather than once per message.
+
+        Deliberately one-way: an id is replaced by a name, never the reverse,
+        and a name is never replaced by another name. Renaming someone people
+        have been addressing for weeks because a platform changed its mind about
+        their display name would be worse than the problem.
+        """
+        if not resolved_username or not external_user_id:
+            return
+        if external_user_id in self._names_known_good:
+            return
+        if self._adapter.is_placeholder_username(resolved_username):
+            return
+        async with self._session_factory() as session:
+            existing = await self._external_user_store.get_by_external_id(
+                session, self._bridge_id, external_user_id
+            )
+            if existing is None:
+                # Not filed yet; the caller creates them a moment later under
+                # the name we already have, so there is nothing to repair and
+                # nothing worth remembering.
+                return
+            if existing.external_username == resolved_username or not (
+                self._adapter.is_placeholder_username(existing.external_username)
+            ):
+                self._names_known_good.add(external_user_id)
+                return
+            logger.info(
+                "Renaming external user %s from its %s id to '%s'",
+                external_user_id,
+                self._bridge_type,
+                resolved_username,
+            )
+            await self._external_user_store.rename(
+                session, existing.id, resolved_username
+            )
+            await session.commit()
+            client_id = existing.client_id
+        # The client keeps its localpart, since that is an address and
+        # changing it would orphan the history, but its display name is what
+        # people read.
+        human_actor = self._client_lifecycle.get(client_id)
+        if human_actor is not None:
+            try:
+                await human_actor.set_display_name(resolved_username)
+            except Exception:
+                logger.warning(
+                    "Renamed external user %s but could not update the display "
+                    "name of its HumanActor",
+                    external_user_id,
+                    exc_info=True,
+                )
+
+    async def ensure_external_user(
+        self, *, external_user_id: str, external_username: str
+    ) -> ExternalUser:
+        """Get-or-create the `ExternalUser` record for a platform identity,
+        without waiting for that person to speak.
+
+        The inbound path creates these lazily on first message, which leaves
+        nobody to claim for a workspace that has only just been connected.
+        Claiming an identity (CHOO-2137) needs the record to exist up front, so
+        this provisions the same human actor the inbound path would have.
+        """
+        async with self._session_factory() as session:
+            existing = await self._external_user_store.get_by_external_id(
+                session, self._bridge_id, external_user_id
+            )
+        if existing is not None:
+            return existing
+
+        client_id = self._human_actors.get(external_user_id)
+        if client_id is None:
+            client_id = await self._create_human_actor(
+                external_user_id, external_username
+            )
+
+        async with self._session_factory() as session:
+            created = await self._external_user_store.get_by_client_id(
+                session, client_id
+            )
+        if created is None:
+            raise RuntimeError(
+                f"Human actor for external user {external_user_id} on bridge "
+                f"{self._bridge_id} was created without an ExternalUser record"
+            )
+        return created
+
+    async def forget_human(self, external_user_id: str, transport_user_id: str) -> None:
+        """Drop what this bridge remembers about a person whose identity was erased.
+
+        Called once their rows are gone and their client is stopped. If they
+        write again they are provisioned afresh, as someone never seen before.
+        """
+        lock = self._human_actor_locks.setdefault(external_user_id, asyncio.Lock())
+        async with lock:
+            self._human_actors.pop(external_user_id, None)
+            self._names_known_good.discard(external_user_id)
+            self._human_user_ids.discard(transport_user_id)
+
+    async def _create_human_actor(
+        self, external_user_id: str, external_username: str
+    ) -> str:
+        """Mint the client identity that stands in for a person on the platform.
+
+        Bound to the **bridge's** tenant, not to whatever room the message
+        that triggered it arrived in. A human actor is per-bridge and outlives that
+        message: the same client is reused for every room this person speaks
+        in, so a client row stamped with the first room's tenant would be
+        wrong for the second — and the client task it starts must not carry
+        that tenant either, which is why `ClientLifecycleService` unbinds
+        before running one.
+        """
+        lock = self._human_actor_locks.setdefault(external_user_id, asyncio.Lock())
+        async with lock:
+            with tenant_scope(self._bridge_tenant_id):
+                return await self._create_human_actor_locked(
+                    external_user_id, external_username
+                )
+
+    async def _create_human_actor_locked(
+        self, external_user_id: str, external_username: str
+    ) -> str:
+        existing = self._human_actors.get(external_user_id)
+        if existing is not None:
+            return existing
+        # Another switch-core process may have minted this person already:
+        # each process learns its bridge's people when the bridge starts, and
+        # someone who first spoke since then is known only in the database.
+        adopted = await self._adopt_human_actor(external_user_id)
+        if adopted is not None:
+            return adopted
+
+        # Defence in depth against agent/user misdetection: a bridged agent
+        # must never get a human actor as if it were an external user. If the
+        # name collides with a registered Switch agent, refuse loudly rather
+        # than create a duplicate "user" identity for it.
+        async with self._session_factory() as session:
+            agent = await self._agent_store.get_by_name(session, external_username)
+        if agent is not None:
+            raise ValueError(
+                f"Refusing to create external-user human actor for '{external_username}'"
+                " on bridge "
+                f"{self._bridge_id}: name collides with a registered Switch agent"
+                " (likely a bridged agent bot misclassified as a user)"
+            )
+
+        sanitized = re.sub(r"[^a-z0-9_-]", "-", external_username.lower()).strip("-")
+        # Scope to the bridge: the same username on two bridges of the same
+        # type (e.g. two Slack workspaces) must map to distinct clients,
+        # since transport_user_id is globally unique but usernames are not.
+        localpart = f"switch-{self._bridge_type}-{self._bridge_id}-{sanitized}"
+        # Two people whose names sanitize alike (`ann.marie` and `ann-marie`)
+        # would share that localpart: the one who comes second gets it with
+        # their platform id's digest appended, the same in every process.
+        digest = hashlib.blake2b(external_user_id.encode(), digest_size=4).hexdigest()
+        candidates = (localpart, f"{localpart}-{digest}")
+
+        for localpart in candidates:
+            try:
+                client = await self._client_lifecycle.create_and_start(
+                    client_type="user",
+                    display_name=external_username,
+                    localpart=localpart,
+                )
+            except IntegrityError:
+                # Taken: by this person, minted by another process between the
+                # read above and here, or by someone else whose name
+                # sanitizes the same.
+                adopted = await self._adopt_human_actor_client(
+                    external_user_id,
+                    external_username,
+                    f"@{localpart}:{self._id_server_name}",
+                )
+                if adopted is not None:
+                    return adopted
+                continue
+            break
+        else:
+            raise RuntimeError(
+                f"No client localpart is free for external user "
+                f"{external_user_id} ({external_username!r}) on bridge "
+                f"{self._bridge_id}"
+            )
+
+        ext_user = ExternalUser(
+            bridge_id=self._bridge_id,
+            external_user_id=external_user_id,
+            external_username=external_username,
+            client_id=client.client_id,
+        )
+        async with self._session_factory() as session:
+            await self._external_user_store.create(session, ext_user)
+            await session.commit()
+
+        self._human_actors[external_user_id] = client.client_id
+        self._human_user_ids.add(client.transport_user_id)
+        self._adapter.prime_mention_targets({external_username: external_user_id})
+
+        logger.info(
+            "Created human actor %s for external user %s on bridge %s",
+            client.transport_user_id,
+            external_user_id,
+            self._bridge_id,
+        )
+        return client.client_id
+
+    async def _adopt_human_actor(self, external_user_id: str) -> str | None:
+        """The human actor another process minted for this person, started
+        here and remembered, or None when there is none yet."""
+        async with self._session_factory() as session:
+            known = await self._external_user_store.get_by_external_id(
+                session, self._bridge_id, external_user_id
+            )
+            record = (
+                None
+                if known is None
+                else await self._client_store.get(session, known.client_id)
+            )
+        if record is None or known is None:
+            return None
+        self._run_human_actor(external_user_id, known.external_username, record)
+        return record.id
+
+    async def _adopt_human_actor_client(
+        self, external_user_id: str, external_username: str, transport_user_id: str
+    ) -> str | None:
+        """The human actor whose client row was written first, when it is this
+        person's; None when it stands for someone else."""
+        deadline = time.monotonic() + _HUMAN_ACTOR_MINTING_SECONDS
+        while True:
+            async with self._session_factory() as session:
+                record = await self._client_store.get_by_transport_user_id(
+                    session, transport_user_id
+                )
+                person = (
+                    None
+                    if record is None
+                    else await self._external_user_store.get_by_client_id(
+                        session, record.id
+                    )
+                )
+            if record is None:
+                raise RuntimeError(
+                    f"Creating the human actor {transport_user_id} conflicted "
+                    "with another, which cannot be read back"
+                )
+            if person is not None:
+                break
+            # Its process writes whose it is right after the client row.
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"The human actor {transport_user_id} has no external user "
+                    f"after {_HUMAN_ACTOR_MINTING_SECONDS:.0f}s, so whose it is "
+                    "cannot be told"
+                )
+            await asyncio.sleep(0.1)
+        if (
+            person.bridge_id != self._bridge_id
+            or person.external_user_id != external_user_id
+        ):
+            return None
+        self._run_human_actor(external_user_id, external_username, record)
+        return record.id
+
+    def _run_human_actor(
+        self, external_user_id: str, external_username: str, record: Client
+    ) -> None:
+        client = self._client_lifecycle.get(record.id)
+        if client is None:
+            client = self._client_lifecycle.start_client(record)
+        self._human_actors[external_user_id] = record.id
+        self._human_user_ids.add(client.transport_user_id)
+        self._adapter.prime_mention_targets({external_username: external_user_id})
+        logger.info(
+            "Adopted human actor %s for external user %s on bridge %s, minted "
+            "by another process",
+            client.transport_user_id,
+            external_user_id,
+            self._bridge_id,
+        )
+
+    async def _channel_for_room(self, transport_room_id: str) -> str | None:
+        """The channel a room is bridged to, from memory or, on a miss, from
+        the room's row. A room bridged through another switch-core process
+        (created from the Console there, or adopted from a channel that
+        process heard of first) is mapped only there until this one reads it,
+        and this process may be the one relaying the room out."""
+        channel_id = self._find_channel(transport_room_id=transport_room_id)
+        if channel_id is not None:
+            return channel_id
+        async with self._session_factory() as session:
+            room = await self._room_store.get_by_transport_room_id(
+                session, transport_room_id
+            )
+        if (
+            room is None
+            or room.bridge_id != self._bridge_id
+            or not room.external_channel_id
+        ):
+            return None
+        self.add_room_mapping(
+            room.id, room.transport_room_id, room.external_channel_id, room.tenant_id
+        )
+        return room.external_channel_id
+
+    async def reload_channel_map(self) -> None:
+        """Map this bridge's rooms as their rows say now, after another
+        process bridged, unbridged or moved one. A mapping made here while
+        the rows were being read is newer than the read, and is kept."""
+        before = dict(self._room_to_channel)
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            rooms = await self._room_store.get_by_bridge(session, self._bridge_id)
+        stored = {
+            (room.id, room.transport_room_id): room
+            for room in rooms
+            if room.external_channel_id
+        }
+        for key, channel_id in before.items():
+            if key not in stored and self._room_to_channel.get(key) == channel_id:
+                logger.info(
+                    "Room %s is no longer bridged to channel %s; unmapping it",
+                    key[0],
+                    channel_id,
+                )
+                self.remove_room_mapping(*key)
+        for key, room in stored.items():
+            if self._room_to_channel.get(key) != room.external_channel_id:
+                assert room.external_channel_id is not None
+                self.add_room_mapping(
+                    room.id,
+                    room.transport_room_id,
+                    room.external_channel_id,
+                    room.tenant_id,
+                )
+
+    def _find_channel(
+        self, room_id: str | None = None, transport_room_id: str | None = None
+    ) -> str | None:
+        for (rid, mrid), channel_id in self._room_to_channel.items():
+            if room_id and rid == room_id:
+                return channel_id
+            if transport_room_id and mrid == transport_room_id:
+                return channel_id
+        return None
+
+    # ── Outbound (room → platform) ──────────────────────────────────────────
+
+    async def handle_outbound_message(
+        self, room: RoomRef, event: TransportMessage
+    ) -> None:
+        logger.debug(
+            "[BRIDGE-OUT] room message from=%s room=%s body=%s",
+            event.sender,
+            room.room_id,
+            event.body[:80] if event.body else "",
+        )
+        if event.sender == self._workspace_consumer_transport_user_id:
+            logger.debug("[BRIDGE-OUT] skipping bridge client message")
+            return
+        if await self._is_human_sender(event.sender):
+            logger.debug(
+                "[BRIDGE-OUT] skipping human actor message from %s", event.sender
+            )
+            return
+
+        channel_id = await self._channel_for_room(room.room_id)
+        if channel_id is None:
+            logger.debug("[BRIDGE-OUT] no channel mapping for room %s", room.room_id)
+            return
+
+        room_id, _ = self._channel_to_room[channel_id]
+        with tenant_scope(await self._room_tenant(room_id)):
+            with self._counted_outbound("message"):
+                await self._relay_outbound_message(channel_id, event)
+
+    async def handle_outbound_command(self, room: RoomRef, event: CommandEvent) -> None:
+        """Post a room command as the text that types it, so the reply threaded
+        under the command has a platform post to sit under.
+
+        A command typed on the platform names its human actor as `user_id`, so
+        `handle_outbound_message` drops it like any other message from there.
+        """
+        assert event.message_id is not None and event.thread_id is not None
+        threaded = event.thread_id != event.message_id
+        await self.handle_outbound_message(
+            room,
+            TransportMessage(
+                room_id=room.room_id,
+                event_id=event.message_id,
+                sender=event.user_id,
+                timestamp=0,
+                content=(
+                    {
+                        "m.relates_to": {
+                            "rel_type": "m.thread",
+                            "event_id": event.thread_id,
+                        }
+                    }
+                    if threaded
+                    else {}
+                ),
+                body=f"!{event.command} {event.args}".strip(),
+                sender_name=event.user_name,
+                thread_root_id=event.thread_id if threaded else None,
+            ),
+        )
+
+    async def _relay_outbound_message(
+        self, channel_id: str, event: TransportMessage
+    ) -> None:
+        event_content = event.content
+        admin_marker = event_content.get(ADMIN_MARKER)
+        platform_marker = event_content.get(PLATFORM_MARKER)
+        sender_name = event.sender_name
+        # An admin/system or platform message renders natively per bridge
+        # (admin_message) rather than on behalf of its room sender, so it
+        # needs no sender_name.
+        is_system = admin_marker is not None or platform_marker is not None
+        if sender_name is None and not is_system:
+            logger.error(
+                "No sender_name in event from %s — skipping outbound", event.sender
+            )
+            return
+
+        logger.debug(
+            "[BRIDGE-OUT] sending to channel=%s sender=%s admin=%s platform=%s",
+            channel_id,
+            sender_name,
+            admin_marker is not None,
+            platform_marker is not None,
+        )
+
+        thread_root_ref = await self._outbound_thread_root_ref(
+            event_content, channel_id
+        )
+
+        if not await self._claim_outbound(channel_id, event.event_id):
+            return
+        try:
+            message_ref = await self._post_outbound_message(
+                channel_id,
+                event,
+                sender_name,
+                thread_root_ref,
+                admin_marker=admin_marker if is_system else None,
+                is_system=is_system,
+            )
+        except MessagePartlySent as partial:
+            message_ref = self._partly_posted(event.event_id, channel_id, partial)
+        except (Exception, asyncio.CancelledError):
+            await asyncio.shield(self._release_outbound(event.event_id))
+            raise
+        await self._settle_outbound(event.event_id, message_ref)
+
+    async def _post_outbound_message(
+        self,
+        channel_id: str,
+        event: TransportMessage,
+        sender_name: str | None,
+        thread_root_ref: str | None,
+        *,
+        admin_marker: object,
+        is_system: bool,
+    ) -> str | None:
+        event_content = event.content
+        if is_system:
+            message_type = (
+                admin_marker.get("type") if isinstance(admin_marker, dict) else None
+            )
+            # Raw, not translated: `admin_message` renders its own body, the
+            # same way the notices posted directly through it do. Translating
+            # here as well ran the body through twice, and the second pass
+            # escapes the markup the first one produced — a command reply
+            # arrived showing its own `<b>` tags.
+            # A platform message sent for a person says so, so the room sees
+            # whose authority it carries. A thread reply sits under a root that
+            # already said it, and a body naming the person needs no second line.
+            body = event.body
+            person = platform_on_behalf_of(event_content)
+            if (
+                person is not None
+                and not _is_thread_reply(event_content)
+                and person.label not in body
+            ):
+                body = f"On behalf of {person.label}:\n\n{body}"
+            return await self._adapter.admin_message(
+                channel_id,
+                body,
+                thread_root_ref,
+                message_type=message_type,
+            )
+        assert sender_name is not None  # guarded by the caller
+        body = event.body
+        if event_content.get(AGENT_GREETING_KEY) is True:
+            body = await self._adapter.agent_greeting(channel_id, sender_name, body)
+        # Only the marker pages a channel. An `@channel` an agent wrote
+        # itself is defused by `translate_outbound` like any other text.
+        room_wide = is_room_wide_mention(event_content)
+        text = (
+            self._adapter.render_room_wide_mention(body)
+            if room_wide
+            else self._adapter.translate_outbound(body)
+        )
+        if UI_CONTENT_KEY in event_content:
+            try:
+                # Re-parsed: the card crossed the transport since it was checked.
+                spec = parse_ui_spec(event_content[UI_CONTENT_KEY])
+                return await self._adapter.send_ui_message(
+                    channel_id,
+                    sender_name,
+                    spec,
+                    text,
+                    thread_root_ref,
+                    room_wide_mention=room_wide,
+                )
+            except (UISpecError, CardRejectedError) as error:
+                logger.error(
+                    "[BRIDGE-OUT] card on %s was not posted; posting its text only: %s",
+                    event.event_id,
+                    error,
+                )
+        return await self._adapter.send_message(
+            channel_id,
+            sender_name,
+            text,
+            thread_root_id=thread_root_ref,
+            room_wide_mention=room_wide,
+        )
+
+    async def _outbound_thread_root_ref(
+        self, event_content: dict[str, object], channel_id: str
+    ) -> str | None:
+        """Bridge threads outbound: if this room message is a threaded reply,
+        resolve its thread root to the external post that anchors the thread."""
+        relates = event_content.get("m.relates_to") or {}
+        if not isinstance(relates, dict) or relates.get("rel_type") != "m.thread":
+            return None
+        root_event_id = relates.get("event_id")
+        if not root_event_id:
+            return None
+        thread_root_ref = await self._external_post_for_event(str(root_event_id))
+        if thread_root_ref is None:
+            logger.warning(
+                "[BRIDGE-OUT] no external post mapped for thread root %s; "
+                "posting top-level in channel %s",
+                root_event_id,
+                channel_id,
+            )
+        return thread_root_ref
+
+    async def handle_outbound_media(
+        self,
+        room: RoomRef,
+        event: TransportMedia,
+        client: WorkspaceConsumer,
+    ) -> None:
+        """Relay a room media event (an agent-sent image/file) out to the
+        external channel.
+
+        Mirrors handle_outbound_message: human actor media is skipped (it originated
+        on the platform), the caption convention is unpacked (a `filename` key
+        means the body is a caption), and the relayed post is recorded in the
+        message map so replies thread both ways. Any file type relays natively
+        via the adapter; a file whose bytes can't be fetched or that exceeds the
+        relay cap gets a disclosed text notice rather than a silent drop.
+
+        A message carrying several files arrives as several media events
+        sharing a group marker; they are buffered here and relayed as ONE
+        platform post. `client` is the bridge's own client, used to fetch the
+        media bytes.
+        """
+        logger.debug(
+            "[BRIDGE-OUT] room media from=%s room=%s body=%s",
+            event.sender,
+            room.room_id,
+            event.body[:80] if event.body else "",
+        )
+        if event.sender == self._workspace_consumer_transport_user_id:
+            return
+        if await self._is_human_sender(event.sender):
+            return
+
+        channel_id = await self._channel_for_room(room.room_id)
+        if channel_id is None:
+            logger.debug("[BRIDGE-OUT] no channel mapping for room %s", room.room_id)
+            return
+
+        room_id, _ = self._channel_to_room[channel_id]
+        with tenant_scope(await self._room_tenant(room_id)):
+            with self._counted_outbound("media"):
+                await self._relay_outbound_media(room, channel_id, event, client)
+
+    async def _is_human_sender(self, sender: str) -> bool:
+        """Whether a room message was written by a person on this bridge, so
+        relaying it out would echo them back to themselves.
+
+        Kept in memory both ways, and read from the database on a miss: a
+        person whose actor another process minted is known there first.
+        """
+        if sender in self._human_user_ids:
+            return True
+        if sender in self._not_human_user_ids:
+            return False
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            human = await self._external_user_store.is_bridge_user(
+                session, self._bridge_id, sender
+            )
+        (self._human_user_ids if human else self._not_human_user_ids).add(sender)
+        return human
+
+    async def _relay_outbound_media(
+        self,
+        room: RoomRef,
+        channel_id: str,
+        event: TransportMedia,
+        client: WorkspaceConsumer,
+    ) -> None:
+        event_content = event.content
+        sender_name = event.sender_name
+        if sender_name is None:
+            logger.error(
+                "No sender_name in media event from %s — skipping outbound",
+                event.sender,
+            )
+            return
+        sender_name = str(sender_name)
+
+        thread_root_ref = await self._outbound_thread_root_ref(
+            event_content, channel_id
+        )
+
+        # Caption convention (mirrors the inbound path): when a `filename` key
+        # is present the event body is a caption; otherwise the body IS the
+        # filename and there is no caption.
+        explicit_filename = event_content.get("filename")
+        filename = str(explicit_filename or event.body or "attachment")
+        caption = event.body if explicit_filename else None
+
+        info = event_content.get("info") or {}
+        mimetype = normalise_mime_type(
+            str(
+                (info.get("mimetype") if isinstance(info, dict) else None)
+                or "application/octet-stream"
+            )
+        )
+
+        data = await self._download_media(client, event.uri, filename)
+        if data is not None and len(data) <= self._max_attachment_bytes:
+            # Part of a multi-file message? Hold it until the whole group has
+            # arrived, then relay all of it as one platform post.
+            group = parse_attachment_group(event_content)
+            if group is not None:
+                group_id, index, total = group
+                pending = self._outbound_groups.setdefault(
+                    group_id,
+                    _PendingOutboundGroup(
+                        total=total, room_id=room.room_id, from_seq=event.seq
+                    ),
+                )
+                pending.from_seq = min(pending.from_seq, event.seq)
+                pending.parts[index] = OutboundAttachment(
+                    filename=filename, mimetype=mimetype, data=data
+                )
+                pending.event_ids[index] = event.event_id
+                if index == 0:
+                    pending.caption = caption
+                if len(pending.parts) < total:
+                    self._schedule_outbound_group_flush(
+                        group_id, channel_id, sender_name, thread_root_ref, client
+                    )
+                    return
+                self._cancel_outbound_group_flush(group_id)
+                self._outbound_groups.pop(group_id, None)
+                await self._relay_outbound_group(
+                    pending, channel_id, sender_name, thread_root_ref
+                )
+                return
+
+        if not await self._claim_outbound(channel_id, event.event_id):
+            return
+        message_ref: str | None
+        try:
+            if data is None or len(data) > self._max_attachment_bytes:
+                if data is not None:
+                    logger.warning(
+                        "[BRIDGE-OUT] attachment %s is %d bytes, over the "
+                        "%d-byte relay cap",
+                        filename,
+                        len(data),
+                        self._max_attachment_bytes,
+                    )
+                note = f"_sent an attachment that couldn't be relayed: {filename}_"
+                body = f"{caption}\n{note}" if caption else note
+                message_ref = await self._adapter.send_message(
+                    channel_id,
+                    sender_name,
+                    self._adapter.translate_outbound(body),
+                    thread_root_id=thread_root_ref,
+                )
+            else:
+                message_ref = await self._adapter.send_attachment(
+                    channel_id,
+                    sender_name,
+                    filename,
+                    mimetype,
+                    data,
+                    caption=caption,
+                    thread_root_id=thread_root_ref,
+                )
+        except MessagePartlySent as partial:
+            message_ref = self._partly_posted(event.event_id, channel_id, partial)
+        except (Exception, asyncio.CancelledError):
+            await asyncio.shield(self._release_outbound(event.event_id))
+            raise
+        await self._settle_outbound(event.event_id, message_ref)
+
+    def held_from(self, room_id: str) -> int | None:
+        """The first file of a multi-file message in this room still waiting
+        for the rest: not posted yet, so the bridge's progress in the room
+        stops before it."""
+        held = [
+            pending.from_seq
+            for pending in [
+                *self._outbound_groups.values(),
+                *self._flushing_outbound_groups,
+            ]
+            if pending.room_id == room_id
+        ]
+        return min(held) if held else None
+
+    def _schedule_outbound_group_flush(
+        self,
+        group_id: str,
+        channel_id: str,
+        sender_name: str,
+        thread_root_ref: str | None,
+        client: WorkspaceConsumer,
+    ) -> None:
+        """Arm the safety net for an incomplete outbound attachment group.
+
+        A group normally completes immediately — the sender posts its events
+        back-to-back. This timer guarantees that a batch that never completes
+        still reaches the platform, flagged, instead of being held forever.
+
+        Armed once per group, NOT re-armed per part, so the deadline bounds the
+        whole group rather than the gap between parts.
+        """
+        if group_id in self._outbound_group_timers:
+            return
+        self._outbound_group_timers[group_id] = asyncio.get_running_loop().call_later(
+            OUTBOUND_GROUP_TIMEOUT_SECONDS,
+            lambda: asyncio.create_task(
+                self._flush_incomplete_outbound_group(
+                    group_id, channel_id, sender_name, thread_root_ref, client
+                )
+            ),
+        )
+
+    def _cancel_outbound_group_flush(self, group_id: str) -> None:
+        timer = self._outbound_group_timers.pop(group_id, None)
+        if timer is not None:
+            timer.cancel()
+
+    async def _flush_incomplete_outbound_group(
+        self,
+        group_id: str,
+        channel_id: str,
+        sender_name: str,
+        thread_root_ref: str | None,
+        client: WorkspaceConsumer,
+    ) -> None:
+        self._outbound_group_timers.pop(group_id, None)
+        pending = self._outbound_groups.get(group_id)
+        if pending is None or not client.running:
+            # A bridge that stopped leaves the group to whoever holds it next:
+            # its progress stops before the group's first file.
+            return
+        # A file of the group arriving while this posts would otherwise be
+        # added to a post already on its way without it, and never sent.
+        del self._outbound_groups[group_id]
+        self._flushing_outbound_groups.append(pending)
+        try:
+            await self._flush_outbound_group(
+                group_id, pending, channel_id, sender_name, thread_root_ref
+            )
+        finally:
+            self._flushing_outbound_groups = [
+                flushing
+                for flushing in self._flushing_outbound_groups
+                if flushing is not pending
+            ]
+            if client.transport is not None:
+                client.transport.held_back_released(pending.room_id)
+
+    async def _flush_outbound_group(
+        self,
+        group_id: str,
+        pending: _PendingOutboundGroup,
+        channel_id: str,
+        sender_name: str,
+        thread_root_ref: str | None,
+    ) -> None:
+        received = len(pending.parts)
+        logger.error(
+            "[BRIDGE-OUT] attachment group %s incomplete: %d of %d parts arrived "
+            "within %ss; relaying what arrived",
+            group_id,
+            received,
+            pending.total,
+            OUTBOUND_GROUP_TIMEOUT_SECONDS,
+        )
+        notice = (
+            f"_incomplete attachment group: relaying {received} of "
+            f"{pending.total} files_"
+        )
+        pending.caption = f"{pending.caption}\n{notice}" if pending.caption else notice
+        await self._relay_outbound_group(
+            pending, channel_id, sender_name, thread_root_ref
+        )
+
+    async def _relay_outbound_group(
+        self,
+        pending: _PendingOutboundGroup,
+        channel_id: str,
+        sender_name: str,
+        thread_root_ref: str | None,
+    ) -> None:
+        # Claimed, and recorded, by the earliest file that arrived: the post
+        # stands for the whole group, and that file is the first of it a reply
+        # can thread under.
+        claim_event_id = pending.event_ids[min(pending.event_ids)]
+        if not await self._claim_outbound(channel_id, claim_event_id):
+            return
+        try:
+            message_ref = await self._adapter.send_attachments(
+                channel_id,
+                sender_name,
+                [pending.parts[i] for i in sorted(pending.parts)],
+                caption=pending.caption,
+                thread_root_id=thread_root_ref,
+            )
+        except MessagePartlySent as partial:
+            message_ref = self._partly_posted(claim_event_id, channel_id, partial)
+        except (Exception, asyncio.CancelledError):
+            await asyncio.shield(self._release_outbound(claim_event_id))
+            raise
+        await self._settle_outbound(claim_event_id, message_ref)
+
+    async def _download_media(
+        self, client: WorkspaceConsumer, media_uri: str | None, filename: str
+    ) -> bytes | None:
+        """Fetch a media URI's bytes via the workspace consumer, or None on failure
+        (logged — the caller posts a disclosed fallback, never a silent drop)."""
+        if not media_uri:
+            logger.error("[BRIDGE-OUT] media event for %s has no media URI", filename)
+            return None
+        if client.transport is None:
+            logger.error(
+                "[BRIDGE-OUT] workspace consumer not connected; cannot fetch %s",
+                media_uri,
+            )
+            return None
+        try:
+            resp = await client.transport.download_media(media_uri)
+        except TransportError as exc:
+            logger.error("[BRIDGE-OUT] failed to download media %s: %s", media_uri, exc)
+            return None
+        return resp.body
+
+    async def handle_outbound_typing(
+        self, room_id: str, agent_name: str, is_typing: bool
+    ) -> None:
+        channel_id = self._find_channel(room_id=room_id)
+        if channel_id is None:
+            logger.error("No channel found for room %s", room_id)
+            return
+
+        await self._adapter.send_typing(channel_id, agent_name, is_typing)
+
+    # ── Protection sync ──────────────────────────────────────────────────────
+
+    # TODO: use this when protection setup is done
+    async def handle_protection_verdict(
+        self, event_id: str, new_content: str | None
+    ) -> None:
+        async with self._session_factory() as session:
+            mapping = await self._bridge_message_map_store.get_by_transport_event_id(
+                session, self._bridge_id, event_id
+            )
+        if mapping is None or mapping.external_post_id is None:
+            return
+
+        channel_id = mapping.external_channel_id
+        message_ref = mapping.external_post_id
+        if new_content is None:
+            await self._adapter.delete_message(channel_id, message_ref)
+            # The post is gone; drop the mapping so it can't resolve later.
+            async with self._session_factory() as session:
+                await self._bridge_message_map_store.delete_by_transport_event_id(
+                    session, self._bridge_id, event_id
+                )
+                await session.commit()
+        else:
+            translated = self._adapter.translate_outbound(new_content)
+            await self._adapter.update_message(channel_id, message_ref, translated)
+
+    # ── Message-map helpers ───────────────────────────────────────────────────
+
+    def _prerecord_message_map(
+        self, transport_event_id: str, external_post_id: str
+    ) -> None:
+        """Anchor a room-event → external-post mapping in memory, synchronously,
+        so it resolves before the durable _record_message_map write commits.
+
+        _record_message_map awaits a DB round-trip that yields the event loop; a
+        fast command reply (e.g. !help) can be relayed during that yield and miss
+        the not-yet-committed row, dropping the result at the channel root rather
+        than in the command's thread. Callers set this immediately after
+        room_send returns, with NO await in between, and pop it once the row is
+        committed. Same discipline as begin_provisioning for the room-mapping
+        race."""
+        self._pending_message_maps[transport_event_id] = external_post_id
+
+    async def _claim_outbound(self, channel_id: str, transport_event_id: str) -> bool:
+        """Claim a room message for posting to the platform, before posting
+        it. False when it is claimed already: posted, or being posted, by
+        whoever held the bridge before. Claiming first is what keeps a
+        hand-over between processes from posting a message twice.
+
+        A post that fails, or is cancelled because the bridge stopped before
+        it finished, lets its claim go, so whoever holds the bridge next posts
+        it; one the platform took just before the cancel then shows twice. A
+        process that dies between the claim and the post leaves the claim,
+        which the next holder claims again once it is
+        `_UNPOSTED_CLAIM_LAPSES_AFTER` old and posts the message, twice if the
+        platform had taken it before the death."""
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            claimed = await self._bridge_message_map_store.claim(
+                session,
+                bridge_id=self._bridge_id,
+                external_channel_id=channel_id,
+                transport_event_id=transport_event_id,
+                unposted_after=_UNPOSTED_CLAIM_LAPSES_AFTER,
+            )
+            await session.commit()
+        if not claimed:
+            logger.info(
+                "[BRIDGE-OUT] %s was already posted to channel %s; not posting it "
+                "again",
+                transport_event_id,
+                channel_id,
+            )
+        return claimed
+
+    @staticmethod
+    def _partly_posted(
+        transport_event_id: str, channel_id: str, partial: MessagePartlySent
+    ) -> str:
+        """The ref to settle a message's claim with when only some of its parts
+        reached the platform.
+
+        Settled rather than let go: a claim let go is posted again by the next
+        delivery, and the parts already in the channel would show twice. What
+        is missing has been said in the channel by the adapter."""
+        logger.error(
+            "[BRIDGE-OUT] %s reached channel %s only in part, and is not posted "
+            "again: %s",
+            transport_event_id,
+            channel_id,
+            partial,
+        )
+        return partial.first_ref
+
+    async def _settle_outbound(
+        self, transport_event_id: str, external_post_id: str | None
+    ) -> None:
+        """Record what a claimed message became on the platform, or let the
+        claim go when the platform took nothing."""
+        if external_post_id is None:
+            await self._release_outbound(transport_event_id)
+            return
+        further_post_ids = self._adapter.take_further_refs(external_post_id)
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            await self._bridge_message_map_store.fill(
+                session,
+                bridge_id=self._bridge_id,
+                transport_event_id=transport_event_id,
+                external_post_id=external_post_id,
+                further_post_ids=further_post_ids,
+            )
+            await session.commit()
+
+    async def _release_outbound(self, transport_event_id: str) -> None:
+        """Let a claim go after the platform refused the post, or the post
+        was cancelled before it finished."""
+        async with tenant_session(
+            self._session_factory, self._bridge_tenant_id
+        ) as session:
+            await self._bridge_message_map_store.release_claim(
+                session,
+                bridge_id=self._bridge_id,
+                transport_event_id=transport_event_id,
+            )
+            await session.commit()
+
+    async def _record_message_map(
+        self,
+        *,
+        external_channel_id: str,
+        transport_event_id: str,
+        external_post_id: str,
+    ) -> None:
+        """Persist a room-event ↔ external-post correlation (idempotent)."""
+        async with self._session_factory() as session:
+            existing = await self._bridge_message_map_store.get_by_transport_event_id(
+                session, self._bridge_id, transport_event_id
+            )
+            if existing is not None:
+                return
+            await self._bridge_message_map_store.create(
+                session,
+                BridgeMessageMap(
+                    bridge_id=self._bridge_id,
+                    external_channel_id=external_channel_id,
+                    transport_event_id=transport_event_id,
+                    external_post_id=external_post_id,
+                ),
+            )
+            await session.commit()
+
+    async def _event_for_external_post(self, external_post_id: str) -> str | None:
+        async with self._session_factory() as session:
+            mapping = await self._bridge_message_map_store.get_by_external_post_id(
+                session, self._bridge_id, external_post_id
+            )
+        return mapping.transport_event_id if mapping is not None else None
+
+    async def _external_post_for_event(self, transport_event_id: str) -> str | None:
+        pending = self._pending_message_maps.get(transport_event_id)
+        if pending is not None:
+            return pending
+        async with self._session_factory() as session:
+            mapping = await self._bridge_message_map_store.get_by_transport_event_id(
+                session, self._bridge_id, transport_event_id
+            )
+        # A claim not filled yet maps to nothing on the platform.
+        return mapping.external_post_id if mapping is not None else None
+
+    # ── Room mapping management ──────────────────────────────────────────────
+
+    def begin_provisioning(self, external_channel_id: str) -> None:
+        """Mark a channel as being provisioned by Switch itself, so inbound
+        join/message handlers do not auto-create a duplicate room for it in the
+        window between the channel existing (bot auto-joins → inbound join
+        fires) and the room↔channel mapping being committed. The caller must
+        record this before awaiting anything after the channel is created, and
+        clear it with end_provisioning once the mapping is established."""
+        self._provisioning_channels.add(external_channel_id)
+
+    def end_provisioning(self, external_channel_id: str) -> None:
+        """Clear the provisioning marker set by begin_provisioning. Idempotent."""
+        self._provisioning_channels.discard(external_channel_id)
+
+    def add_room_mapping(
+        self,
+        room_id: str,
+        transport_room_id: str,
+        external_channel_id: str,
+        tenant_id: str,
+    ) -> None:
+        """Register a room↔channel mapping, and the room's tenant with it.
+
+        The tenant is a required argument rather than something looked up
+        later because every caller already has the room row in hand. Taking it
+        here is what lets `_traced` bind a tenant for a room created *after*
+        this bridge started without a database read on the inbound path — and,
+        more to the point, without a read that would run under whatever tenant
+        happened to be bound at the time.
+        """
+        key = (room_id, transport_room_id)
+        self._channel_to_room[external_channel_id] = key
+        self._room_to_channel[key] = external_channel_id
+        self._room_tenants[room_id] = tenant_id
+
+    def remove_room_mapping(self, room_id: str, transport_room_id: str) -> None:
+        key = (room_id, transport_room_id)
+        channel_id = self._room_to_channel.pop(key, None)
+        if channel_id is not None:
+            self._channel_to_room.pop(channel_id, None)
+        self._room_tenants.pop(room_id, None)

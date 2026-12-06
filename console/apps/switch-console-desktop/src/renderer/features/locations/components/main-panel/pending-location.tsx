@@ -1,0 +1,87 @@
+import { AlertCircle, Check, Loader2, X } from 'lucide-react';
+import { observer } from 'mobx-react-lite';
+import { type UnregisteredLocation } from '@renderer/features/locations/stores/location';
+import { getLocationManagerStore } from '@renderer/features/locations/stores/location-selectors';
+import { navigateHome } from '@renderer/features/switch-servers/home-target';
+import { Button } from '@renderer/lib/ui/button';
+
+type Stage = 'creating-repo' | 'cloning' | 'registering';
+
+const STAGE_LABELS: Record<Stage, string> = {
+  'creating-repo': 'Creating repository',
+  cloning: 'Cloning',
+  registering: 'Registering',
+};
+
+const STAGES_BY_MODE: Record<'pick' | 'clone' | 'new', Stage[]> = {
+  pick: ['registering'],
+  clone: ['cloning', 'registering'],
+  new: ['creating-repo', 'cloning', 'registering'],
+};
+
+export const PendingLocationStatus = observer(function PendingLocationStatus({
+  location,
+}: {
+  location: UnregisteredLocation;
+}) {
+  const stages = STAGES_BY_MODE[location.mode];
+  const currentStageIndex = stages.indexOf(location.phase as Stage);
+  const isError = location.phase === 'error';
+
+  const handleDismiss = () => {
+    getLocationManagerStore().removeUnregisteredLocation(location.id);
+    navigateHome();
+  };
+
+  return (
+    <div className="flex min-w-0 flex-1 flex-col items-center justify-center gap-6 p-8">
+      <div className="flex w-full max-w-sm min-w-0 flex-col items-center gap-3 text-center">
+        <h2 className="mb-2 text-base">{location.name}</h2>
+
+        {stages.map((stage, i) => {
+          const isDone = !isError && i < currentStageIndex;
+          const isActive = !isError && stage === location.phase;
+          return (
+            <div key={stage} className="flex items-center justify-center gap-3">
+              <div className="flex h-5 w-5 shrink-0 items-center justify-center">
+                {isDone ? (
+                  <Check className="h-4 w-4 text-foreground-success" />
+                ) : isActive ? (
+                  <Loader2 className="text-muted-foreground h-4 w-4 animate-spin" />
+                ) : (
+                  <div className="bg-muted-foreground/30 h-2 w-2 rounded-full" />
+                )}
+              </div>
+              <span
+                className={
+                  isActive
+                    ? 'text-sm font-medium text-foreground'
+                    : isDone
+                      ? 'text-muted-foreground text-sm'
+                      : 'text-muted-foreground/50 text-sm'
+                }
+              >
+                {STAGE_LABELS[stage]}
+              </span>
+            </div>
+          );
+        })}
+
+        {isError && (
+          <div className="mt-2 flex w-full min-w-0 flex-col gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-3">
+            <div className="flex min-w-0 items-start gap-2 text-left">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+              <span className="min-w-0 text-sm break-words text-destructive">
+                {location.error ?? 'An error occurred'}
+              </span>
+            </div>
+            <Button size="sm" variant="outline" className="self-center" onClick={handleDismiss}>
+              <X className="mr-1.5 h-3.5 w-3.5" />
+              Dismiss
+            </Button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});

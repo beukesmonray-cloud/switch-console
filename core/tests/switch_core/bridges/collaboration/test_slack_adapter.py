@@ -1,0 +1,1797 @@
+from __future__ import annotations
+
+import asyncio
+import re
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+from slack_sdk.errors import SlackApiError
+from slack_sdk.socket_mode.request import SocketModeRequest
+
+from switch_core.bridges.collaboration.collaboration_core import _no_agents_notice
+from switch_core.bridges.collaboration.models import (
+    BridgeOperationError,
+    InboundChannelRemoved,
+    InboundCommand,
+    InboundMessage,
+    InboundMessageDeleted,
+    InboundMessageEdited,
+)
+from switch_core.bridges.collaboration.slack.adapter import (
+    SlackAdapter,
+    SlackConnectionConfig,
+    SlackUser,
+)
+
+
+def _adapter() -> SlackAdapter:
+    adapter = SlackAdapter(
+        config=SlackConnectionConfig(
+            bot_token="xoxb-test",
+            app_token="xapp-test",
+            workspace_id="T123",
+        )
+    )
+    adapter.set_tenant_id("tenant-1")
+    return adapter
+
+
+def _run(coro: Any) -> Any:
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
+def _capture_messages(adapter: SlackAdapter) -> list[InboundMessage]:
+    captured: list[InboundMessage] = []
+
+    async def on_message(msg: InboundMessage) -> None:
+        captured.append(msg)
+
+    adapter._on_message = on_message
+    # Pre-cache the channel name so resolution does not need a live web client.
+    adapter._channel_name_cache["C123"] = "general"
+    return captured
+
+
+def _capture_commands(adapter: SlackAdapter) -> list[InboundCommand]:
+    captured: list[InboundCommand] = []
+
+    async def on_command(cmd: InboundCommand) -> None:
+        captured.append(cmd)
+
+    adapter._on_command = on_command
+    adapter._channel_name_cache["C123"] = "general"
+    return captured
+
+
+class _FakeWebClient:
+    """Captures chat_postMessage / chat_delete kwargs and returns canned ts."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.deletes: list[dict[str, Any]] = []
+        self.updates: list[dict[str, Any]] = []
+        self.reactions: list[tuple[str, str]] = []
+        self.api_calls: list[tuple[str, dict[str, Any]]] = []
+        # ts values actually handed back, in order — lets a test assert that
+        # everything posted was also removed.
+        self.issued: list[str] = []
+        self._next_ts = iter(["999.9", "888.8", "777.7"])
+
+    async def chat_postMessage(self, **kwargs: Any) -> dict[str, str]:
+        self.calls.append(kwargs)
+        try:
+            ts = next(self._next_ts)
+        except StopIteration:
+            ts = "000.0"
+        self.issued.append(ts)
+        return {"ts": ts}
+
+    async def chat_delete(self, **kwargs: Any) -> dict[str, bool]:
+        self.deletes.append(kwargs)
+        return {"ok": True}
+
+    async def chat_update(self, **kwargs: Any) -> dict[str, bool]:
+        self.updates.append(kwargs)
+        return {"ok": True}
+
+    async def reactions_add(self, **kwargs: Any) -> dict[str, bool]:
+        # The eyes that mark the message an agent is working on.
+        self.reactions.append(("add", kwargs["timestamp"]))
+        return {"ok": True}
+
+    async def reactions_remove(self, **kwargs: Any) -> dict[str, bool]:
+        self.reactions.append(("remove", kwargs["timestamp"]))
+        return {"ok": True}
+
+    async def api_call(self, method: str, **kwargs: Any) -> dict[str, bool]:
+        # Slack's agent session status, which the pinned SDK has no typed
+        # method for. Captured rather than ignored so a test can assert the
+        # native status tracks the turn.
+        self.api_calls.append((method, kwargs))
+        return {"ok": True}
+
+
+# ── Attachments ────────────────────────────────────────────────────────────
+
+
+def test_fetch_downloads_image_attachment() -> None:
+    adapter = _adapter()
+    downloaded: list[str] = []
+
+    async def fake_download(url: str) -> bytes:
+        downloaded.append(url)
+        return b"img-bytes"
+
+    adapter._download_file = fake_download  # type: ignore[assignment]
+
+    files = [
+        {
+            "id": "F1",
+            "name": "cat.png",
+            "mimetype": "image/png",
+            "url_private_download": "https://files.slack.com/cat.png",
+        }
+    ]
+    attachments, failures = _run(adapter._fetch_attachments(files))
+
+    assert failures == []
+    assert len(attachments) == 1
+    assert attachments[0].filename == "cat.png"
+    assert attachments[0].mimetype == "image/png"
+    assert attachments[0].data == b"img-bytes"
+    assert downloaded == ["https://files.slack.com/cat.png"]
+
+
+def test_fetch_downloads_non_image_attachment() -> None:
+    adapter = _adapter()
+    downloaded: list[str] = []
+
+    async def fake_download(url: str) -> bytes:
+        downloaded.append(url)
+        return b"# notes"
+
+    adapter._download_file = fake_download  # type: ignore[assignment]
+
+    files = [
+        {
+            "id": "F1",
+            "name": "notes.md",
+            "mimetype": "text/markdown",
+            "url_private_download": "https://files.slack.com/notes.md",
+        }
+    ]
+    attachments, failures = _run(adapter._fetch_attachments(files))
+
+    # Every file type is relayed now — not just images.
+    assert failures == []
+    assert len(attachments) == 1
+    assert attachments[0].filename == "notes.md"
+    assert attachments[0].mimetype == "text/markdown"
+    assert attachments[0].data == b"# notes"
+    assert downloaded == ["https://files.slack.com/notes.md"]
+
+
+def test_fetch_failed_download_reported_as_failure() -> None:
+    adapter = _adapter()
+
+    async def fake_download(url: str) -> bytes:
+        if "bad" in url:
+            raise RuntimeError("boom")
+        return b"ok"
+
+    adapter._download_file = fake_download  # type: ignore[assignment]
+
+    files = [
+        {
+            "id": "bad",
+            "name": "bad.png",
+            "mimetype": "image/png",
+            "url_private": "https://files.slack.com/bad.png",
+        },
+        {
+            "id": "good",
+            "name": "good.jpg",
+            "mimetype": "image/jpeg",
+            "url_private": "https://files.slack.com/good.jpg",
+        },
+    ]
+    attachments, failures = _run(adapter._fetch_attachments(files))
+
+    # The good file still comes through; the bad one is disclosed, not dropped.
+    assert [a.filename for a in attachments] == ["good.jpg"]
+    assert [f.filename for f in failures] == ["bad.png"]
+    assert failures[0].reason
+
+
+def test_fetch_oversize_file_reported_without_downloading() -> None:
+    adapter = _adapter()
+    downloaded: list[str] = []
+
+    async def fake_download(url: str) -> bytes:
+        downloaded.append(url)
+        return b"x" * 100
+
+    adapter._download_file = fake_download  # type: ignore[assignment]
+    adapter.set_max_attachment_bytes(10)
+
+    files = [
+        {
+            "id": "F1",
+            "name": "huge.bin",
+            "mimetype": "application/octet-stream",
+            "size": 100,
+            "url_private_download": "https://files.slack.com/huge.bin",
+        }
+    ]
+    attachments, failures = _run(adapter._fetch_attachments(files))
+
+    # Slack reports the size up front, so we never spend the download.
+    assert attachments == []
+    assert downloaded == []
+    assert [f.filename for f in failures] == ["huge.bin"]
+    assert failures[0].reason
+
+
+def test_fetch_multiple_files_all_returned() -> None:
+    adapter = _adapter()
+
+    async def fake_download(url: str) -> bytes:
+        return url.rsplit("/", 1)[-1].encode()
+
+    adapter._download_file = fake_download  # type: ignore[assignment]
+
+    files = [
+        {
+            "id": "F1",
+            "name": "cat.png",
+            "mimetype": "image/png",
+            "url_private": "https://files.slack.com/cat.png",
+        },
+        {
+            "id": "F2",
+            "name": "notes.md",
+            "mimetype": "text/markdown",
+            "url_private": "https://files.slack.com/notes.md",
+        },
+        {
+            "id": "F3",
+            "name": "doc.pdf",
+            "mimetype": "application/pdf",
+            "url_private": "https://files.slack.com/doc.pdf",
+        },
+    ]
+    attachments, failures = _run(adapter._fetch_attachments(files))
+
+    assert failures == []
+    assert [a.filename for a in attachments] == ["cat.png", "notes.md", "doc.pdf"]
+    assert [a.data for a in attachments] == [b"cat.png", b"notes.md", b"doc.pdf"]
+
+
+def test_fetch_no_files_returns_empty() -> None:
+    adapter = _adapter()
+    assert _run(adapter._fetch_attachments([])) == ([], [])
+
+
+# ── Inbound threading ────────────────────────────────────────────────────────
+
+
+def test_inbound_threaded_reply_sets_root_id() -> None:
+    adapter = _adapter()
+    captured = _capture_messages(adapter)
+
+    event = {
+        "channel": "C123",
+        "ts": "200.2",
+        "user": "U1",
+        "text": "a reply",
+        "channel_type": "channel",
+        "thread_ts": "100.1",
+    }
+    _run(adapter._handle_message_event(event))
+
+    assert len(captured) == 1
+    assert captured[0].root_id == "C123:100.1"
+    assert captured[0].message_ref == "C123:200.2"
+
+
+def test_inbound_top_level_has_no_root_id() -> None:
+    adapter = _adapter()
+    captured = _capture_messages(adapter)
+
+    # Slack sets thread_ts == ts on a thread's own root; treat it as top-level.
+    event = {
+        "channel": "C123",
+        "ts": "100.1",
+        "user": "U1",
+        "text": "top level",
+        "channel_type": "channel",
+        "thread_ts": "100.1",
+    }
+    _run(adapter._handle_message_event(event))
+
+    assert len(captured) == 1
+    assert captured[0].root_id is None
+
+
+# ── Subtype filtering ────────────────────────────────────────────────────────
+
+
+def test_file_share_subtype_is_processed() -> None:
+    adapter = _adapter()
+    captured = _capture_messages(adapter)
+
+    async def fake_download(url: str) -> bytes:
+        return b"img"
+
+    adapter._download_file = fake_download  # type: ignore[assignment]
+
+    event = {
+        "channel": "C123",
+        "ts": "300.3",
+        "user": "U1",
+        "text": "here is a file",
+        "channel_type": "channel",
+        "subtype": "file_share",
+        "files": [
+            {
+                "id": "F1",
+                "name": "p.png",
+                "mimetype": "image/png",
+                "url_private": "https://files.slack.com/p.png",
+            }
+        ],
+    }
+    _run(adapter._handle_message_event(event))
+
+    assert len(captured) == 1
+    assert [a.filename for a in captured[0].attachments] == ["p.png"]
+
+
+class _Takebacks:
+    def __init__(self, adapter: SlackAdapter) -> None:
+        self.deleted: list[InboundMessageDeleted] = []
+        self.edited: list[InboundMessageEdited] = []
+        self.removed: list[InboundChannelRemoved] = []
+        adapter.set_takeback_handlers(
+            on_message_deleted=self._on_deleted,
+            on_message_edited=self._on_edited,
+            on_channel_removed=self._on_removed,
+        )
+
+    async def _on_deleted(self, event: InboundMessageDeleted) -> None:
+        self.deleted.append(event)
+
+    async def _on_edited(self, event: InboundMessageEdited) -> None:
+        self.edited.append(event)
+
+    async def _on_removed(self, event: InboundChannelRemoved) -> None:
+        self.removed.append(event)
+
+
+def _dispatch(adapter: SlackAdapter, event: dict[str, Any]) -> None:
+    _run(adapter.dispatch_event(envelope_type="events_api", payload={"event": event}))
+
+
+def test_a_deleted_post_is_reported_by_the_ref_it_came_in_with() -> None:
+    adapter = _adapter()
+    takebacks = _Takebacks(adapter)
+    captured = _capture_messages(adapter)
+
+    _dispatch(
+        adapter,
+        {
+            "type": "message",
+            "subtype": "message_deleted",
+            "channel": "C123",
+            "ts": "401.1",
+            "deleted_ts": "400.4",
+            "hidden": True,
+            "previous_message": {"type": "message", "ts": "400.4", "text": "hi"},
+        },
+    )
+
+    assert takebacks.deleted == [
+        InboundMessageDeleted(channel_id="C123", message_ref="C123:400.4")
+    ]
+    assert captured == []
+
+
+def test_an_edited_post_is_reported_with_its_new_words() -> None:
+    adapter = _adapter()
+    takebacks = _Takebacks(adapter)
+    captured = _capture_messages(adapter)
+
+    _dispatch(
+        adapter,
+        {
+            "type": "message",
+            "subtype": "message_changed",
+            "channel": "C123",
+            "ts": "401.1",
+            "hidden": True,
+            "message": {
+                "type": "message",
+                "user": "U1",
+                "ts": "400.4",
+                "text": "after",
+            },
+            "previous_message": {
+                "type": "message",
+                "user": "U1",
+                "ts": "400.4",
+                "text": "before",
+            },
+        },
+    )
+
+    assert takebacks.edited == [
+        InboundMessageEdited(
+            channel_id="C123", message_ref="C123:400.4", content="after"
+        )
+    ]
+    assert takebacks.deleted == []
+    assert captured == []
+
+
+def test_an_edited_app_post_is_read_from_its_blocks_like_a_new_one() -> None:
+    adapter = _adapter()
+    takebacks = _Takebacks(adapter)
+    blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "resolved"}}]
+
+    _dispatch(
+        adapter,
+        {
+            "type": "message",
+            "subtype": "message_changed",
+            "channel": "C123",
+            "ts": "401.1",
+            "message": {
+                "type": "message",
+                "bot_id": "BAPP",
+                "ts": "400.4",
+                "text": "",
+                "blocks": blocks,
+            },
+            "previous_message": {
+                "type": "message",
+                "bot_id": "BAPP",
+                "ts": "400.4",
+                "text": "firing",
+            },
+        },
+    )
+
+    assert [e.content for e in takebacks.edited] == [
+        adapter._extract_rich_text({"blocks": blocks})
+    ]
+
+
+def test_the_bridges_own_edits_are_not_reported() -> None:
+    """Every streamed or plan-block `chat.update` of the bridge's own post comes
+    back as `message_changed`; none of it is a person's edit."""
+    adapter = _adapter()
+    adapter._bot_user_id = "UBOT"
+    adapter._bot_id = "BSELF"
+    takebacks = _Takebacks(adapter)
+
+    for ts, author in (("400.4", {"user": "UBOT"}), ("400.5", {"bot_id": "BSELF"})):
+        _dispatch(
+            adapter,
+            {
+                "type": "message",
+                "subtype": "message_changed",
+                "channel": "C123",
+                "ts": "401.1",
+                "message": {"type": "message", **author, "ts": ts, "text": "more"},
+                "previous_message": {
+                    "type": "message",
+                    **author,
+                    "ts": ts,
+                    "text": "some",
+                },
+            },
+        )
+
+    assert takebacks.edited == []
+    assert takebacks.deleted == []
+
+
+def test_a_link_unfurling_is_not_an_edit() -> None:
+    adapter = _adapter()
+    takebacks = _Takebacks(adapter)
+    text = "see <https://example.com>"
+
+    _dispatch(
+        adapter,
+        {
+            "type": "message",
+            "subtype": "message_changed",
+            "channel": "C123",
+            "ts": "401.1",
+            "message": {
+                "type": "message",
+                "user": "U1",
+                "ts": "400.4",
+                "text": text,
+                "attachments": [
+                    {"title": "Example", "from_url": "https://example.com"}
+                ],
+            },
+            "previous_message": {
+                "type": "message",
+                "user": "U1",
+                "ts": "400.4",
+                "text": text,
+            },
+        },
+    )
+
+    assert takebacks.edited == []
+    assert takebacks.deleted == []
+
+
+def test_a_thread_root_deleted_under_its_replies_is_reported_deleted() -> None:
+    adapter = _adapter()
+    takebacks = _Takebacks(adapter)
+
+    _dispatch(
+        adapter,
+        {
+            "type": "message",
+            "subtype": "message_changed",
+            "channel": "C123",
+            "ts": "401.1",
+            "message": {
+                "type": "message",
+                "subtype": "tombstone",
+                "ts": "400.4",
+                "thread_ts": "400.4",
+                "text": "This message was deleted.",
+            },
+            "previous_message": {
+                "type": "message",
+                "user": "U1",
+                "ts": "400.4",
+                "text": "root",
+            },
+        },
+    )
+
+    assert takebacks.deleted == [
+        InboundMessageDeleted(channel_id="C123", message_ref="C123:400.4")
+    ]
+    assert takebacks.edited == []
+
+
+@pytest.mark.parametrize(
+    ("event_type", "deleted"),
+    [
+        ("channel_deleted", True),
+        ("group_deleted", True),
+        ("channel_archive", False),
+        ("group_archive", False),
+    ],
+)
+def test_a_channel_deleted_or_archived_is_reported(
+    event_type: str, deleted: bool
+) -> None:
+    adapter = _adapter()
+    takebacks = _Takebacks(adapter)
+
+    _dispatch(adapter, {"type": event_type, "channel": "C123", "user": "U1"})
+
+    assert takebacks.removed == [
+        InboundChannelRemoved(channel_id="C123", deleted=deleted)
+    ]
+
+
+def test_a_takeback_that_fails_is_left_for_slack_to_send_again() -> None:
+    adapter = _adapter()
+    takebacks = _Takebacks(adapter)
+    refusals = [RuntimeError("the database refused the delete")]
+
+    async def on_deleted(event: InboundMessageDeleted) -> None:
+        if refusals:
+            raise refusals.pop()
+        takebacks.deleted.append(event)
+
+    adapter._on_message_deleted = on_deleted
+    acknowledged: list[str] = []
+    socket = AsyncMock()
+    socket.send_socket_mode_response.side_effect = lambda response: acknowledged.append(
+        response.envelope_id
+    )
+
+    def envelope(envelope_id: str) -> SocketModeRequest:
+        return SocketModeRequest(
+            type="events_api",
+            envelope_id=envelope_id,
+            payload={
+                "event": {
+                    "type": "message",
+                    "subtype": "message_deleted",
+                    "channel": "C123",
+                    "ts": "401.1",
+                    "deleted_ts": "400.4",
+                }
+            },
+        )
+
+    with pytest.raises(RuntimeError):
+        _run(adapter._handle_socket_event(socket, envelope("envelope-1")))
+    _run(adapter._handle_socket_event(socket, envelope("envelope-2")))
+
+    assert acknowledged == ["envelope-2"]
+    assert [e.message_ref for e in takebacks.deleted] == ["C123:400.4"]
+
+
+def test_third_party_bot_message_is_bridged() -> None:
+    adapter = _adapter()
+    adapter._bot_user_id = "UBOT"
+    adapter._bot_id = "BSELF"
+    captured = _capture_messages(adapter)
+
+    event = {
+        "channel": "C123",
+        "ts": "600.6",
+        "text": "Triggered: container restart spike",
+        "channel_type": "channel",
+        "subtype": "bot_message",
+        "bot_id": "BDATADOG",
+        "username": "Datadog",
+        "bot_profile": {"name": "Datadog"},
+    }
+    _run(adapter._handle_message_event(event))
+
+    assert len(captured) == 1
+    assert captured[0].sender_id == "BDATADOG"
+    assert captured[0].sender_name == "Datadog"
+    assert captured[0].content == "Triggered: container restart spike"
+
+
+def test_bot_message_body_extracted_from_blocks() -> None:
+    adapter = _adapter()
+    adapter._bot_user_id = "UBOT"
+    adapter._bot_id = "BSELF"
+    captured = _capture_messages(adapter)
+
+    event = {
+        "channel": "C123",
+        "ts": "600.8",
+        "text": "",
+        "channel_type": "channel",
+        "subtype": "bot_message",
+        "bot_id": "BDATADOG",
+        "username": "Datadog",
+        "blocks": [
+            {
+                "type": "header",
+                "text": {"type": "plain_text", "text": "Triggered: tests"},
+            },
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "system.load.1 over * was > 0.0"},
+            },
+        ],
+    }
+    _run(adapter._handle_message_event(event))
+
+    assert len(captured) == 1
+    assert "Triggered: tests" in captured[0].content
+    assert "system.load.1 over * was > 0.0" in captured[0].content
+
+
+def test_bot_message_body_extracted_from_attachments() -> None:
+    adapter = _adapter()
+    adapter._bot_user_id = "UBOT"
+    adapter._bot_id = "BSELF"
+    captured = _capture_messages(adapter)
+
+    event = {
+        "channel": "C123",
+        "ts": "600.9",
+        "text": "",
+        "channel_type": "channel",
+        "subtype": "bot_message",
+        "bot_id": "BDATADOG",
+        "username": "Datadog",
+        "attachments": [
+            {
+                "title": "Triggered: tests",
+                "text": "Metric value: 1.708",
+                "fallback": "ignored",
+            },
+        ],
+    }
+    _run(adapter._handle_message_event(event))
+
+    assert len(captured) == 1
+    assert "Triggered: tests" in captured[0].content
+    assert "Metric value: 1.708" in captured[0].content
+    assert "ignored" not in captured[0].content
+
+
+def test_attachment_title_link_becomes_slack_link() -> None:
+    adapter = _adapter()
+    adapter._bot_user_id = "UBOT"
+    adapter._bot_id = "BSELF"
+    captured = _capture_messages(adapter)
+
+    event = {
+        "channel": "C123",
+        "ts": "601.0",
+        "text": "",
+        "channel_type": "channel",
+        "subtype": "bot_message",
+        "bot_id": "BDATADOG",
+        "username": "Datadog",
+        "attachments": [
+            {
+                "title": "Warn: container restart spike",
+                "title_link": "https://app.datadoghq.com/monitors/123",
+                "text": "A container has restarted",
+            },
+        ],
+    }
+    _run(adapter._handle_message_event(event))
+
+    raw = captured[0].content
+    assert (
+        "<https://app.datadoghq.com/monitors/123|Warn: container restart spike>" in raw
+    )
+    # And translate_inbound renders it as a clickable markdown link.
+    rendered = adapter.translate_inbound(raw)
+    assert (
+        "[Warn: container restart spike](https://app.datadoghq.com/monitors/123)"
+        in rendered
+    )
+
+
+def test_translate_inbound_converts_slack_links() -> None:
+    adapter = _adapter()
+    assert (
+        adapter.translate_inbound("see <https://example.com|the docs> now")
+        == "see [the docs](https://example.com) now"
+    )
+    assert (
+        adapter.translate_inbound("bare <https://example.com>")
+        == "bare https://example.com"
+    )
+
+
+def test_own_bot_message_is_skipped() -> None:
+    adapter = _adapter()
+    adapter._bot_user_id = "UBOT"
+    adapter._bot_id = "BSELF"
+    captured = _capture_messages(adapter)
+
+    event = {
+        "channel": "C123",
+        "ts": "600.7",
+        "text": "bridged echo",
+        "channel_type": "channel",
+        "subtype": "bot_message",
+        "bot_id": "BSELF",
+    }
+    _run(adapter._handle_message_event(event))
+
+    assert captured == []
+
+
+# ── Outbound threading ───────────────────────────────────────────────────────
+
+
+def test_send_message_threads_under_explicit_root() -> None:
+    adapter = _adapter()
+    fake = _FakeWebClient()
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    ref = _run(
+        adapter.send_message(
+            "C123", "agent-bot", "hi there", thread_root_id="C123:1700.5"
+        )
+    )
+
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["thread_ts"] == "1700.5"
+    assert fake.calls[0]["channel"] == "C123"
+    assert ref == "C123:999.9"
+
+
+def test_send_message_top_level_has_no_thread_ts() -> None:
+    adapter = _adapter()
+    fake = _FakeWebClient()
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    _run(adapter.send_message("C123", "agent-bot", "hi", thread_root_id=None))
+
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["thread_ts"] is None
+
+
+def test_a_room_wide_mention_in_a_group_dm_is_not_auto_threaded() -> None:
+    # A group DM threads an agent's reply under the last person's message,
+    # and Slack sends no channel-wide alert from a thread.
+    adapter = _adapter()
+    fake = _FakeWebClient()
+    adapter._web_client = fake  # type: ignore[assignment]
+    adapter._channel_type_cache["G1"] = "mpim"
+    adapter._last_user_message_ts["G1"] = "100.1"
+
+    _run(
+        adapter.send_message("G1", "agent-bot", "<!channel> hi", room_wide_mention=True)
+    )
+    _run(adapter.send_message("G1", "agent-bot", "hi"))
+
+    assert fake.calls[0]["thread_ts"] is None
+    assert fake.calls[1]["thread_ts"] == "100.1"
+
+
+# ── Thinking indicator threading ─────────────────────────────────────────────
+
+
+def test_inbound_message_records_active_thread_root() -> None:
+    adapter = _adapter()
+    _capture_messages(adapter)
+
+    # A top-level message anchors its own thread.
+    _run(
+        adapter._handle_message_event(
+            {
+                "channel": "C123",
+                "ts": "100.1",
+                "user": "U1",
+                "text": "hi",
+                "channel_type": "channel",
+            }
+        )
+    )
+    assert adapter._last_thread_ts["C123"] == "100.1"
+
+    # A reply belongs to the root thread, not its own ts.
+    _run(
+        adapter._handle_message_event(
+            {
+                "channel": "C123",
+                "ts": "200.2",
+                "user": "U1",
+                "text": "reply",
+                "channel_type": "channel",
+                "thread_ts": "100.1",
+            }
+        )
+    )
+    assert adapter._last_thread_ts["C123"] == "100.1"
+
+
+def test_thinking_indicator_posts_in_active_thread() -> None:
+    adapter = _adapter()
+    fake = _FakeWebClient()
+    adapter._web_client = fake  # type: ignore[assignment]
+    adapter._last_thread_ts["C123"] = "100.1"
+
+    _run(adapter.send_typing("C123", "agent-bot", True))
+
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["thread_ts"] == "100.1"
+    assert fake.calls[0]["text"] == "_thinking..._"
+
+
+def test_new_typing_turn_replaces_stale_indicator() -> None:
+    # A second addressed turn must delete the leftover placeholder and post a
+    # fresh one (in the now-current thread), never recycle the old message.
+    adapter = _adapter()
+    fake = _FakeWebClient()
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    adapter._last_thread_ts["C123"] = "100.1"
+    _run(adapter.send_typing("C123", "agent-bot", True))
+    assert adapter._thinking_ts[("C123", "agent-bot")] == "999.9"
+
+    # New turn arrives in a different thread; the old indicator is cleared.
+    adapter._last_thread_ts["C123"] = "200.2"
+    _run(adapter.send_typing("C123", "agent-bot", True))
+
+    assert fake.deletes == [{"channel": "C123", "ts": "999.9"}]
+    assert len(fake.calls) == 2
+    assert fake.calls[1]["thread_ts"] == "200.2"
+    assert adapter._thinking_ts[("C123", "agent-bot")] == "888.8"
+
+
+def test_stop_typing_deletes_indicator() -> None:
+    adapter = _adapter()
+    fake = _FakeWebClient()
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    adapter._last_thread_ts["C123"] = "100.1"
+    _run(adapter.send_typing("C123", "agent-bot", True))
+    _run(adapter.send_typing("C123", "agent-bot", False))
+
+    assert fake.deletes == [{"channel": "C123", "ts": "999.9"}]
+    assert ("C123", "agent-bot") not in adapter._thinking_ts
+
+
+def test_stop_typing_without_indicator_is_noop() -> None:
+    adapter = _adapter()
+    fake = _FakeWebClient()
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    _run(adapter.send_typing("C123", "agent-bot", False))
+
+    assert fake.deletes == []
+
+
+# ── Self-mention (tagging the app) ───────────────────────────────────────────
+
+
+def test_self_mention_token_set_when_bot_tagged() -> None:
+    adapter = _adapter()
+    adapter._bot_user_id = "UBOT"
+    captured = _capture_messages(adapter)
+
+    event = {
+        "channel": "C123",
+        "ts": "500.5",
+        "user": "U1",
+        "text": "hey <@UBOT> can you help",
+        "channel_type": "channel",
+    }
+    _run(adapter._handle_message_event(event))
+
+    assert len(captured) == 1
+    assert captured[0].self_mention_token == "UBOT"
+
+
+def test_self_mention_token_none_when_bot_not_tagged() -> None:
+    adapter = _adapter()
+    adapter._bot_user_id = "UBOT"
+    captured = _capture_messages(adapter)
+
+    event = {
+        "channel": "C123",
+        "ts": "500.5",
+        "user": "U1",
+        "text": "hey <@U999> can you help",
+        "channel_type": "channel",
+    }
+    _run(adapter._handle_message_event(event))
+
+    assert len(captured) == 1
+    assert captured[0].self_mention_token is None
+
+
+def test_admin_message_posts_as_app_in_thread() -> None:
+    adapter = _adapter()
+    fake = _FakeWebClient()
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    ref = _run(adapter.admin_message("C123", "use !set-alias", "C123:500.5"))
+
+    assert ref == "C123:999.9"
+    assert len(fake.calls) == 1
+    call = fake.calls[0]
+    assert call["channel"] == "C123"
+    assert call["text"] == "use !set-alias"
+    assert call["thread_ts"] == "500.5"
+    # Posted as the app itself — no per-agent username/icon override.
+    assert "username" not in call
+    assert "icon_url" not in call
+
+
+def test_admin_message_renders_markdown_as_mrkdwn() -> None:
+    adapter = _adapter()
+    fake = _FakeWebClient()
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    _run(
+        adapter.admin_message(
+            "C123", _no_agents_notice(None, replies_and_commands_only=False)
+        )
+    )
+
+    text = fake.calls[0]["text"]
+    assert "**" not in text
+    assert "*To add an agent*" in text
+    assert "`!invite-agent @agent-name`" in text
+
+
+# ── Outbound mention resolution ──────────────────────────────────────────────
+
+
+def test_outbound_mention_resolves_to_slack_user() -> None:
+    adapter = _adapter()
+    adapter._username_to_id["doe.jane"] = "U123"
+
+    assert adapter.translate_outbound("@doe.jane here you go") == "<@U123> here you go"
+
+
+def test_outbound_unknown_mention_left_as_plain_text() -> None:
+    adapter = _adapter()
+    assert adapter.translate_outbound("@nobody hello") == "@nobody hello"
+
+
+# ── DM channel provisioning ──────────────────────────────────────────────────
+
+
+class _FakeDMWebClient:
+    """Records conversations_create / conversations_invite kwargs."""
+
+    def __init__(
+        self, invite_error: str | None = None, taken: frozenset[str] = frozenset()
+    ) -> None:
+        self.creates: list[dict[str, Any]] = []
+        self.invites: list[dict[str, Any]] = []
+        self._invite_error = invite_error
+        self._taken = taken
+
+    async def conversations_create(self, **kwargs: Any) -> dict[str, Any]:
+        self.creates.append(kwargs)
+        if kwargs["name"] in self._taken:
+            raise SlackApiError("name_taken", response={"error": "name_taken"})
+        return {"channel": {"id": "C-DM"}}
+
+    async def conversations_invite(self, **kwargs: Any) -> dict[str, Any]:
+        self.invites.append(kwargs)
+        if self._invite_error is not None:
+            raise SlackApiError(
+                self._invite_error, response={"error": self._invite_error}
+            )
+        return {"ok": True}
+
+
+def test_create_dm_channel_makes_private_channel_and_invites_user() -> None:
+    adapter = _adapter()
+    fake = _FakeDMWebClient()
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    channel_id = _run(
+        adapter.create_dm_channel(
+            agent_name="Order Planner",
+            user_name="doe.jane",
+            user_external_id="U123",
+        )
+    )
+
+    assert channel_id == "C-DM"
+    assert len(fake.creates) == 1
+    # A private channel, named <agent>-<user> with non-slug runs dashed.
+    assert fake.creates[0]["is_private"] is True
+    assert fake.creates[0]["name"] == "order-planner-doe-jane"
+    # The single user is invited to the freshly created channel.
+    assert fake.invites == [{"channel": "C-DM", "users": "U123"}]
+
+
+def test_create_dm_channel_suffixes_a_taken_name() -> None:
+    adapter = _adapter()
+    fake = _FakeDMWebClient(taken=frozenset({"buddy-raul"}))
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    _run(
+        adapter.create_dm_channel(
+            agent_name="buddy", user_name="raul", user_external_id="U1"
+        )
+    )
+
+    assert [create["name"] for create in fake.creates][0] == "buddy-raul"
+    assert re.fullmatch(r"buddy-raul-[0-9a-f]{8}", fake.creates[1]["name"])
+
+
+def test_create_dm_channel_tolerates_already_in_channel() -> None:
+    adapter = _adapter()
+    fake = _FakeDMWebClient(invite_error="already_in_channel")
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    # An "already in channel" invite is not an error — the channel still stands.
+    channel_id = _run(
+        adapter.create_dm_channel(agent_name="a", user_name="u", user_external_id="U1")
+    )
+
+    assert channel_id == "C-DM"
+
+
+def test_create_dm_channel_raises_on_real_invite_failure() -> None:
+    adapter = _adapter()
+    fake = _FakeDMWebClient(invite_error="user_not_found")
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    # A genuine invite failure must surface — a DM with no user is useless.
+    try:
+        _run(
+            adapter.create_dm_channel(
+                agent_name="a", user_name="u", user_external_id="Ubad"
+            )
+        )
+        raised = False
+    except SlackApiError:
+        raised = True
+    assert raised
+
+
+# ── Channel creation ─────────────────────────────────────────────────────────
+
+
+class _FakeCreateWebClient:
+    """Answers conversations_create with the refusals queued in `errors`, one
+    per call, then with success."""
+
+    def __init__(self, errors: list[dict[str, Any]]) -> None:
+        self.names: list[str] = []
+        self._errors = list(errors)
+
+    async def conversations_create(self, **kwargs: Any) -> dict[str, Any]:
+        self.names.append(kwargs["name"])
+        if self._errors:
+            body = self._errors.pop(0)
+            raise SlackApiError(body["error"], response=body)
+        return {"channel": {"id": "C-NEW", "name": kwargs["name"]}}
+
+    async def conversations_setTopic(self, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True}
+
+
+def test_create_channel_retries_a_taken_name_with_a_suffix() -> None:
+    adapter = _adapter()
+    fake = _FakeCreateWebClient([{"ok": False, "error": "name_taken"}])
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    created = _run(adapter.create_channel("Payments", "topic"))
+
+    assert fake.names[0] == "payments"
+    assert re.fullmatch(r"payments-[0-9a-f]{8}", fake.names[1])
+    assert created.id == "C-NEW"
+    assert created.name == fake.names[1]
+
+
+def test_create_channel_missing_scope_is_not_retried_and_names_the_scope() -> None:
+    adapter = _adapter()
+    fake = _FakeCreateWebClient(
+        [{"ok": False, "error": "missing_scope", "needed": "groups:write"}]
+    )
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    with pytest.raises(BridgeOperationError) as raised:
+        _run(
+            adapter.create_channel("Payments", "topic", channel_type="channel_private")
+        )
+
+    assert fake.names == ["payments"]
+    assert "missing_scope" in str(raised.value)
+    assert "groups:write" in str(raised.value)
+    assert isinstance(raised.value.__cause__, SlackApiError)
+
+
+def test_create_channel_invalid_name_is_the_callers_to_fix() -> None:
+    adapter = _adapter()
+    fake = _FakeCreateWebClient([{"ok": False, "error": "invalid_name_required"}])
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    with pytest.raises(ValueError, match="invalid_name_required"):
+        _run(adapter.create_channel("!!!", "topic"))
+
+    assert len(fake.names) == 1
+
+
+def test_create_channel_taken_twice_reports_the_second_refusal() -> None:
+    adapter = _adapter()
+    fake = _FakeCreateWebClient(
+        [{"ok": False, "error": "name_taken"}, {"ok": False, "error": "name_taken"}]
+    )
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    with pytest.raises(BridgeOperationError, match="name_taken"):
+        _run(adapter.create_channel("Payments", "topic"))
+
+    assert len(fake.names) == 2
+
+
+def test_create_dm_channel_missing_scope_is_not_retried() -> None:
+    adapter = _adapter()
+    fake = _FakeCreateWebClient(
+        [{"ok": False, "error": "missing_scope", "needed": "groups:write"}]
+    )
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    with pytest.raises(BridgeOperationError, match="groups:write"):
+        _run(
+            adapter.create_dm_channel(
+                agent_name="a", user_name="u", user_external_id="U1"
+            )
+        )
+
+    assert fake.names == ["a-u"]
+
+
+def test_create_channel_with_a_revoked_token_says_to_reconnect() -> None:
+    adapter = _adapter()
+    fake = _FakeCreateWebClient([{"ok": False, "error": "token_revoked"}])
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    with pytest.raises(BridgeOperationError, match="Reconnect the Slack bridge"):
+        _run(adapter.create_channel("Payments", "topic"))
+
+    assert len(fake.names) == 1
+
+
+def test_create_dm_channel_with_names_that_slug_to_nothing_still_has_a_name() -> None:
+    adapter = _adapter()
+    fake = _FakeCreateWebClient([])
+    fake.conversations_invite = _accept_invite  # type: ignore[attr-defined]
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    channel_id = _run(
+        adapter.create_dm_channel(
+            agent_name="助手", user_name="Żółć", user_external_id="U1"
+        )
+    )
+
+    assert channel_id == "C-NEW"
+    assert fake.names == ["dm"]
+
+
+def test_create_dm_channel_invalid_name_is_not_blamed_on_a_room_name() -> None:
+    adapter = _adapter()
+    fake = _FakeCreateWebClient([{"ok": False, "error": "invalid_name_specials"}])
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    with pytest.raises(BridgeOperationError) as raised:
+        _run(
+            adapter.create_dm_channel(
+                agent_name="a", user_name="u", user_external_id="U1"
+            )
+        )
+
+    assert "invalid_name_specials" in str(raised.value)
+    assert "room name" not in str(raised.value)
+
+
+async def _accept_invite(**kwargs: Any) -> dict[str, Any]:
+    return {"ok": True}
+
+
+# ── Slash commands ───────────────────────────────────────────────────────────
+
+
+class _FakeSlashWebClient:
+    """Serves users_info / conversations_info / chat_postMessage for slash."""
+
+    def __init__(self, *, is_private: bool = False) -> None:
+        self._is_private = is_private
+        self.posts: list[dict[str, Any]] = []
+
+    async def users_info(self, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "user": {
+                "name": "doe.jane",
+                "profile": {"display_name": "Jane"},
+            }
+        }
+
+    async def conversations_info(self, **kwargs: Any) -> dict[str, Any]:
+        return {"channel": {"is_private": self._is_private}}
+
+    async def chat_postMessage(self, **kwargs: Any) -> dict[str, str]:
+        self.posts.append(kwargs)
+        return {"ts": "111.1"}
+
+
+def _capture_commands(adapter: SlackAdapter) -> list[InboundCommand]:
+    captured: list[InboundCommand] = []
+
+    async def on_command(cmd: InboundCommand) -> None:
+        captured.append(cmd)
+
+    adapter._on_command = on_command
+    return captured
+
+
+def test_typed_command_translates_slack_mention() -> None:
+    adapter = _adapter()
+    adapter._user_cache["U1"] = SlackUser(name="jane", display_name="Jane")
+    adapter._user_cache["U999"] = SlackUser(name="worker", display_name="Worker")
+    adapter._channel_name_cache["C123"] = "general"
+    commands = _capture_commands(adapter)
+
+    _run(
+        adapter._handle_message_event(
+            {
+                "channel": "C123",
+                "ts": "100.1",
+                "user": "U1",
+                "text": "!invite-agent <@U999>",
+                "channel_type": "channel",
+            }
+        )
+    )
+
+    assert len(commands) == 1
+    assert commands[0].command == "invite-agent"
+    assert commands[0].args == "@worker"
+
+
+def test_slash_command_maps_to_in_room_command() -> None:
+    adapter = _adapter()
+    fake = _FakeSlashWebClient()
+    adapter._web_client = fake  # type: ignore[assignment]
+    commands = _capture_commands(adapter)
+
+    _run(
+        adapter._handle_slash_command(
+            {
+                "command": "/reset",
+                "text": "@worker",
+                "channel_id": "C123",
+                "user_id": "U123",
+            }
+        )
+    )
+
+    assert len(commands) == 1
+    cmd = commands[0]
+    # The leading `/` is stripped so the name matches the in-room command.
+    assert cmd.command == "reset"
+    assert cmd.args == "@worker"
+    assert cmd.channel_id == "C123"
+    assert cmd.channel_type == "channel_public"
+    # A visible "Running …" message is posted (as the app — no username
+    # override), and the command's result is routed into ITS thread via the
+    # message ref.
+    assert len(fake.posts) == 1
+    assert "username" not in fake.posts[0]
+    assert "/reset @worker" in fake.posts[0]["text"]
+    assert cmd.message_ref == "C123:111.1"
+
+
+def test_slash_command_private_channel_type_resolved() -> None:
+    adapter = _adapter()
+    adapter._web_client = _FakeSlashWebClient(is_private=True)  # type: ignore[assignment]
+    commands = _capture_commands(adapter)
+
+    _run(
+        adapter._handle_slash_command(
+            {
+                "command": "/agents-status",
+                "text": "",
+                "channel_id": "C123",
+                "user_id": "U123",
+            }
+        )
+    )
+
+    assert commands[0].channel_type == "channel_private"
+
+
+def test_slash_command_translates_slack_mention() -> None:
+    adapter = _adapter()
+    adapter._web_client = _FakeSlashWebClient()  # type: ignore[assignment]
+    # Prime the user cache so the encoded mention resolves to a name.
+    adapter._user_cache["U999"] = SlackUser(name="worker", display_name="Worker")
+    commands = _capture_commands(adapter)
+
+    _run(
+        adapter._handle_slash_command(
+            {
+                "command": "/interrupt",
+                "text": "<@U999>",
+                "channel_id": "C123",
+                "user_id": "U123",
+            }
+        )
+    )
+
+    # `<@U999>` is normalised to `@worker` so command targeting resolves it.
+    assert commands[0].args == "@worker"
+
+
+def test_translate_inbound_handles_escaped_mention_with_label() -> None:
+    adapter = _adapter()
+    adapter._user_cache["U012ABCDEF"] = SlackUser(name="worker", display_name="Worker")
+    # Slash-command escaping sends mentions as `<@U…|username>`; both the piped
+    # and bare forms must resolve to `@name`.
+    assert adapter.translate_inbound("reset <@U012ABCDEF|worker>") == "reset @worker"
+    assert adapter.translate_inbound("reset <@U012ABCDEF>") == "reset @worker"
+
+
+def test_translate_inbound_unknown_piped_mention_falls_back_to_id() -> None:
+    adapter = _adapter()
+    # The bridge bot's own id is not in the user cache; it must fall back to the
+    # raw id (its room-alias key) rather than being dropped, so alias routing
+    # still resolves for an aliased app mention.
+    assert adapter.translate_inbound("<@U0B1BF0JP6H|agent switch>") == "@U0B1BF0JP6H"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("<!channel> deploy at five", "@channel deploy at five"),
+        ("<!here> anyone?", "@here anyone?"),
+        ("<!everyone> heads up", "@everyone heads up"),
+        ("<!channel|@channel> labelled", "@channel labelled"),
+        ("<!here|here> labelled", "@here labelled"),
+        ("<!group> legacy private channel", "@channel legacy private channel"),
+        ("<!CHANNEL> any case", "@channel any case"),
+    ],
+)
+def test_translate_inbound_shows_a_channel_wide_mention_as_the_word(
+    raw: str, expected: str
+) -> None:
+    assert _adapter().translate_inbound(raw) == expected
+
+
+def test_translate_inbound_leaves_a_user_group_to_its_own_rule() -> None:
+    # `<!subteam^…>` shares the `<!` prefix and must not be read as a page.
+    assert _adapter().translate_inbound("<!subteam^S123|@ops> hi") == "@ops hi"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "is `if a &lt; b &amp;&amp; b &gt; c` right?",
+            "is `if a < b && b > c` right?",
+        ),
+        ("cat log.txt &gt; out.txt", "cat log.txt > out.txt"),
+        ("List&lt;String&gt; and x -&gt; y", "List<String> and x -> y"),
+        ("R&amp;D and Q&amp;A", "R&D and Q&A"),
+        ("```\nfoo &amp;&amp; bar\n```", "```\nfoo && bar\n```"),
+    ],
+)
+def test_translate_inbound_decodes_slack_entities(raw: str, expected: str) -> None:
+    assert _adapter().translate_inbound(raw) == expected
+
+
+def test_translate_inbound_decodes_once() -> None:
+    # A person who types `&lt;` literally is sent `&amp;lt;`.
+    assert _adapter().translate_inbound("write &amp;lt; for <") == "write &lt; for <"
+
+
+def test_translate_inbound_leaves_other_entities_alone() -> None:
+    # Slack escapes only `&`, `<` and `>`, so anything else is what was typed.
+    assert (
+        _adapter().translate_inbound("&quot;hi&quot; &#39;") == "&quot;hi&quot; &#39;"
+    )
+
+
+def test_translate_inbound_a_typed_angle_bracket_is_not_markup() -> None:
+    adapter = _adapter()
+    adapter._user_cache["U999"] = SlackUser(name="worker", display_name="Worker")
+    assert (
+        adapter.translate_inbound("&lt;@U999&gt; and &lt;https://example.com&gt;")
+        == "<@U999> and <https://example.com>"
+    )
+
+
+def test_translate_inbound_decodes_a_link_url() -> None:
+    assert (
+        _adapter().translate_inbound("<https://example.com/?a=1&amp;b=2|search>")
+        == "[search](https://example.com/?a=1&b=2)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("see <#C0123ABCD|general>", "see #general"),
+        ("see <#C0123ABCD|>", "see #ops-room"),
+        ("see <#C0123ABCD>", "see #ops-room"),
+        ("see <#C9999>", "see #C9999"),
+    ],
+)
+def test_translate_inbound_shows_a_channel_link_as_its_name(
+    raw: str, expected: str
+) -> None:
+    adapter = _adapter()
+    adapter._channel_name_cache["C0123ABCD"] = "ops-room"
+    assert adapter.translate_inbound(raw) == expected
+
+
+def test_typed_command_args_are_decoded_once_end_to_end() -> None:
+    # The adapter hands the core arguments it has not decoded; the core's own
+    # `translate_inbound` then decodes them once.
+    adapter = _adapter()
+    adapter._user_cache["U1"] = SlackUser(name="jane", display_name="Jane")
+    adapter._user_cache["U999"] = SlackUser(name="worker", display_name="Worker")
+    adapter._channel_name_cache["C123"] = "general"
+    commands = _capture_commands(adapter)
+
+    _run(
+        adapter._handle_message_event(
+            {
+                "channel": "C123",
+                "ts": "100.1",
+                "user": "U1",
+                "text": "!assign <@U999> a &lt; b &amp;lt;",
+                "channel_type": "channel",
+            }
+        )
+    )
+
+    assert adapter.translate_inbound(commands[0].args) == "@worker a < b &lt;"
+
+
+def test_slash_command_args_are_decoded_once_end_to_end() -> None:
+    adapter = _adapter()
+    adapter._web_client = _FakeSlashWebClient()  # type: ignore[assignment]
+    commands = _capture_commands(adapter)
+
+    _run(
+        adapter._handle_slash_command(
+            {
+                "command": "/assign",
+                "text": "@worker a &lt; b &amp;lt;",
+                "channel_id": "C123",
+                "user_id": "U123",
+            }
+        )
+    )
+
+    assert adapter.translate_inbound(commands[0].args) == "@worker a < b &lt;"
+
+
+def test_slash_command_without_channel_is_ignored() -> None:
+    adapter = _adapter()
+    commands = _capture_commands(adapter)
+
+    _run(
+        adapter._handle_slash_command(
+            {"command": "/reset", "text": "", "channel_id": "", "user_id": "U1"}
+        )
+    )
+
+    assert commands == []
+
+
+class _FakeConversationsInfoClient:
+    """Minimal web client answering conversations_info for get_channel_type."""
+
+    def __init__(self, channel: dict[str, Any]) -> None:
+        self._channel = channel
+
+    async def conversations_info(self, **_: Any) -> dict[str, Any]:
+        return {"channel": self._channel}
+
+
+def test_bot_join_fires_on_app_joined() -> None:
+    from switch_core.bridges.collaboration.models import InboundAppJoin
+
+    adapter = _adapter()
+    adapter._bot_user_id = "UBOT"
+    adapter._web_client = _FakeConversationsInfoClient({})  # type: ignore[assignment]
+    adapter._channel_name_cache["C123"] = "general"
+
+    joins: list[InboundAppJoin] = []
+
+    async def on_app_joined(join: InboundAppJoin) -> None:
+        joins.append(join)
+
+    adapter._on_app_joined = on_app_joined
+
+    _run(
+        adapter._handle_member_joined_channel(
+            {
+                "type": "member_joined_channel",
+                "user": "UBOT",
+                "channel": "C123",
+                "inviter": "UALICE",
+            }
+        )
+    )
+
+    assert len(joins) == 1
+    assert joins[0].channel_id == "C123"
+    assert joins[0].channel_type == "channel_public"
+    assert joins[0].channel_name == "general"
+    # Who invited it, so their linked Switch user can own the room.
+    assert joins[0].added_by_external_user_id == "UALICE"
+
+
+def test_user_join_does_not_fire_on_app_joined() -> None:
+    from switch_core.bridges.collaboration.models import (
+        InboundAppJoin,
+        InboundUserJoin,
+    )
+
+    adapter = _adapter()
+    adapter._bot_user_id = "UBOT"
+    adapter._web_client = _FakeConversationsInfoClient({})  # type: ignore[assignment]
+    adapter._channel_name_cache["C123"] = "general"
+    adapter._user_cache["U1"] = SlackUser(name="alice", display_name="Alice")
+
+    app_joins: list[InboundAppJoin] = []
+    user_joins: list[InboundUserJoin] = []
+
+    async def on_app_joined(join: InboundAppJoin) -> None:
+        app_joins.append(join)
+
+    async def on_user_joined(join: InboundUserJoin) -> None:
+        user_joins.append(join)
+
+    adapter._on_app_joined = on_app_joined
+    adapter._on_user_joined = on_user_joined
+
+    _run(
+        adapter._handle_member_joined_channel(
+            {"type": "member_joined_channel", "user": "U1", "channel": "C123"}
+        )
+    )
+
+    assert app_joins == []
+    assert len(user_joins) == 1
+    assert user_joins[0].external_user_id == "U1"
+
+
+# ── Outbound attachments ─────────────────────────────────────────────────────
+
+
+class _FakeUploadWebClient(_FakeWebClient):
+    """Adds files_upload_v2 capture on top of the postMessage fake."""
+
+    def __init__(
+        self,
+        *,
+        upload_response: dict[str, Any] | None = None,
+        upload_error: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.uploads: list[dict[str, Any]] = []
+        self._upload_response = upload_response or {"files": []}
+        self._upload_error = upload_error
+
+    async def files_upload_v2(self, **kwargs: Any) -> dict[str, Any]:
+        self.uploads.append(kwargs)
+        if self._upload_error:
+            raise SlackApiError(self._upload_error, {"error": self._upload_error})
+        return self._upload_response
+
+
+def test_send_attachment_uploads_file_with_sender_and_caption() -> None:
+    adapter = _adapter()
+    fake = _FakeUploadWebClient(
+        upload_response={"files": [{"shares": {"public": {"C123": [{"ts": "42.1"}]}}}]}
+    )
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    ref = _run(
+        adapter.send_attachment(
+            "C123",
+            "agent-a",
+            "plot.png",
+            "image/png",
+            b"bytes",
+            caption="the **plot**",
+            thread_root_id="C123:11.0",
+        )
+    )
+
+    assert len(fake.uploads) == 1
+    up = fake.uploads[0]
+    assert up["channel"] == "C123"
+    assert up["file"] == b"bytes"
+    assert up["filename"] == "plot.png"
+    # Sender identity is preserved in the comment (bolded), caption translated
+    # to mrkdwn (** → *).
+    assert up["initial_comment"] == "*agent-a*: the *plot*"
+    assert up["thread_ts"] == "11.0"
+    # The share ts from the upload response becomes the message ref.
+    assert ref == "C123:42.1"
+
+
+def test_send_attachment_without_caption_names_sender_and_file() -> None:
+    adapter = _adapter()
+    fake = _FakeUploadWebClient()
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    ref = _run(adapter.send_attachment("C123", "agent-a", "cat.png", "image/png", b"x"))
+
+    assert fake.uploads[0]["initial_comment"] == "*agent-a* sent `cat.png`"
+    assert fake.uploads[0]["thread_ts"] is None
+    # No share info in the response → no ref (threading correlation degraded).
+    assert ref is None
+
+
+def test_send_attachment_upload_failure_falls_back_to_disclosed_text() -> None:
+    adapter = _adapter()
+    fake = _FakeUploadWebClient(upload_error="upload_failed")
+    adapter._web_client = fake  # type: ignore[assignment]
+
+    ref = _run(
+        adapter.send_attachment(
+            "C123", "agent-a", "cat.png", "image/png", b"x", caption="look"
+        )
+    )
+
+    # The failure surfaces as a visible text message, never a silent drop.
+    assert len(fake.calls) == 1
+    assert "couldn't be relayed" in fake.calls[0]["text"]
+    assert "cat.png" in fake.calls[0]["text"]
+    assert fake.calls[0]["username"] == "agent-a"
+    assert ref == "C123:999.9"
+
+
+# ── Code-formatted commands (near-miss intake) ───────────────────────────────
+
+
+def test_unwrap_code_span() -> None:
+    unwrap = SlackAdapter._unwrap_code_span
+    assert unwrap("`!cmd`") == "!cmd"
+    assert unwrap("```!cmd```") == "!cmd"
+    assert unwrap("  `!invite-agent @x`  ") == "!invite-agent @x"
+    # Not a whole-message span: prose around it, or two spans — left untouched.
+    assert unwrap("run `!cmd` now") == "run `!cmd` now"
+    assert unwrap("`!a` `!b`") == "`!a` `!b`"
+    # Plain text and degenerate fences are returned as-is.
+    assert unwrap("plain text") == "plain text"
+    assert unwrap("`") == "`"
+
+
+def test_backtick_wrapped_command_from_human_is_run() -> None:
+    adapter = _adapter()
+    commands = _capture_commands(adapter)
+    messages = _capture_messages(adapter)
+
+    _run(
+        adapter._handle_message_event(
+            {
+                "channel": "C123",
+                "ts": "100.1",
+                "user": "U1",
+                "text": "`!invite-agent @switch-onboarder`",
+                "channel_type": "channel",
+            }
+        )
+    )
+
+    # The command runs despite the code formatting, and is not also bridged as
+    # an ordinary message.
+    assert len(commands) == 1
+    assert commands[0].command == "invite-agent"
+    assert commands[0].args == "@switch-onboarder"
+    assert messages == []
+
+
+def test_code_span_command_inside_prose_is_not_run() -> None:
+    adapter = _adapter()
+    commands = _capture_commands(adapter)
+    messages = _capture_messages(adapter)
+
+    _run(
+        adapter._handle_message_event(
+            {
+                "channel": "C123",
+                "ts": "100.1",
+                "user": "U1",
+                "text": "run `!invite-agent @x` to add it",
+                "channel_type": "channel",
+            }
+        )
+    )
+
+    # A reference embedded in prose stays an ordinary message, never a command.
+    assert commands == []
+    assert len(messages) == 1
+
+
+def test_backtick_wrapped_command_from_bot_is_not_run() -> None:
+    adapter = _adapter()
+    adapter._bot_id = "BSELF"
+    commands = _capture_commands(adapter)
+    _capture_messages(adapter)
+
+    _run(
+        adapter._handle_message_event(
+            {
+                "channel": "C123",
+                "ts": "100.1",
+                "text": "`!invite-agent @x`",
+                "channel_type": "channel",
+                "bot_id": "BDATADOG",
+            }
+        )
+    )
+
+    # An agent posting a `!command` reference must never trigger it.
+    assert commands == []
