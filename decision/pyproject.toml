@@ -38,3 +38,6 @@ ignore = ["E501"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["switch_decision"]
+
+[tool.vercel]
+entrypoint = "switch_decision.app:app"
